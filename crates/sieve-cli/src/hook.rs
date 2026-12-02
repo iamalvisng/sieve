@@ -74,10 +74,9 @@ pub fn run(args: &HookArgs, _dir_override: Option<&Path>) -> Result<(), String> 
         "cursor-session-end" => {}
         "pre-read" => {
             let text = if is_bash_call(&input) {
-                // A plain code search is rewritten once; any other Bash call
-                // goes on to the large-read rewrite. One process runs per call.
-                handle_pre_search_rewrite(&input, &project_dir)
-                    .or_else(|| handle_pre_bash(&input, &project_dir))
+                // A Bash search passes unchanged; only the large-read
+                // rewrite applies to a Bash call.
+                handle_pre_bash(&input, &project_dir)
             } else if is_grep_call(&input) {
                 handle_pre_search_deny(&input, &project_dir)
                     .map(|reason| pre_search_deny_json(&reason))
@@ -1720,42 +1719,11 @@ fn handle_pre_read(input: &Value, project_dir: &Path) -> Option<String> {
 /// the same command sent again passes and a different command is denied. A
 /// call with no session id, or a record that does not reach the disk, passes.
 fn handle_pre_search_deny(input: &Value, project_dir: &Path) -> Option<String> {
-    search_once(input, project_dir).map(|plan| plan.deny_text())
-}
-
-/// Rewrites a plain Bash code search once to the equal `find` command, which
-/// falls back to the original search when `find` prints nothing. It returns
-/// the `PreToolUse` allow JSON. It keeps every other `tool_input` field. The
-/// once-only record is the one the deny uses: the same command sent again
-/// passes untouched.
-fn handle_pre_search_rewrite(input: &Value, project_dir: &Path) -> Option<String> {
-    let plan = search_once(input, project_dir)?;
-    let exe = std::env::current_exe().ok()?;
-    let mut tool_input = input.get("tool_input")?.clone();
-    let original = tool_input.get("command")?.as_str()?.to_string();
-    tool_input["command"] = Value::from(plan.rewrite(exe.to_str()?, &original));
-    Some(
-        serde_json::json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "allow",
-                "updatedInput": tool_input,
-            },
-        })
-        .to_string(),
-    )
-}
-
-/// The plan for a plain code search that the once-only record has not seen.
-/// The record keeps the command, so the same command sent again passes and a
-/// different command gets a plan. A call with no session id, or a record that
-/// does not reach the disk, passes.
-fn search_once(input: &Value, project_dir: &Path) -> Option<crate::route::FindPlan> {
     input
         .get("session_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())?;
-    let plan = crate::route::pre_search_plan(input, project_dir)?;
+    let text = crate::route::pre_search(input, project_dir)?;
     // The key holds only the fields that decide the search. The host adds
     // `description`, `timeout` and similar fields to a Bash call and the model
     // changes them on a repeat, so they stay out. A Grep call that reaches
@@ -1782,7 +1750,7 @@ fn search_once(input: &Value, project_dir: &Path) -> Option<crate::route::FindPl
             // The second identical command passes and clears its record.
             !session.denied_searches.remove(&command) && session.denied_searches.insert(command)
         });
-    (deny && recorded).then_some(plan)
+    (deny && recorded).then_some(text)
 }
 
 /// Builds the `PreToolUse` deny payload that gives Claude Code the search
@@ -4610,37 +4578,6 @@ mod tests {
             handle_pre_search_deny(&grep("crates/engine/src"), root).is_some(),
             "a changed path is a new search"
         );
-    }
-
-    #[test]
-    fn test_pre_search_rewrite_keeps_the_other_fields_and_runs_once() {
-        let dir = crate::route::tests::fixture("rewrite-once");
-        let root = dir.0.as_path();
-        let mut first = deny_input(root, Some("s1"), "rg -w total crates");
-        first["tool_input"]["description"] = Value::from("Find total");
-        first["tool_input"]["timeout"] = Value::from(5000);
-        let json: Value =
-            serde_json::from_str(&handle_pre_search_rewrite(&first, root).expect("rewrites"))
-                .expect("json");
-        let hso = &json["hookSpecificOutput"];
-        assert_eq!(hso["hookEventName"], "PreToolUse");
-        assert_eq!(hso["permissionDecision"], "allow");
-        let updated = &hso["updatedInput"];
-        assert_eq!(updated["description"], "Find total");
-        assert_eq!(updated["timeout"], 5000);
-        let command = updated["command"].as_str().expect("command");
-        assert!(
-            command.contains(" find '\\btotal\\b' --in 'crates'"),
-            "{command}"
-        );
-        assert!(
-            command.ends_with("else\n{\nrg -w total crates\n}\nfi"),
-            "{command}"
-        );
-        // The repeat passes untouched; a missing session id passes too.
-        assert_eq!(handle_pre_search_rewrite(&first, root), None);
-        let no_session = deny_input(root, None, "rg -w total crates");
-        assert_eq!(handle_pre_search_rewrite(&no_session, root), None);
     }
 
     #[test]

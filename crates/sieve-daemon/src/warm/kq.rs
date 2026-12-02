@@ -61,7 +61,6 @@ pub(super) struct Kq {
     by_fd: HashMap<RawFd, Entry>,
     by_path: HashMap<PathBuf, RawFd>,
     filter: Filter,
-    /// The most fds this watch may hold, a half of the soft limit.
     max_fds: usize,
     /// True when a registration met the budget: the watch is incomplete.
     full: bool,
@@ -108,11 +107,16 @@ fn is_gone(flags: u32) -> bool {
     flags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_REVOKE) != 0
 }
 
+const MAX_WATCH: usize = 8_192;
+
 impl Kq {
     /// Opens a watch on the tree of `filter`. It gives `None` when the fd
-    /// count would pass half of `limit`, or when the kernel refuses.
+    /// count would pass half of `limit` or 8,192, the smaller one, or when
+    /// the kernel refuses.
     pub(super) fn open(filter: &Filter, limit: u64) -> Option<Kq> {
-        let max_fds = usize::try_from(limit / 2).unwrap_or(usize::MAX);
+        let max_fds = usize::try_from(limit / 2)
+            .unwrap_or(usize::MAX)
+            .min(MAX_WATCH);
         // SAFETY: `kqueue` takes no argument and gives a new fd or -1.
         let kq = unsafe { libc::kqueue() };
         if kq < 0 {
@@ -501,6 +505,16 @@ mod tests {
         }
         assert!(Kq::open(&filter(&root), 8).is_none());
         assert!(Kq::open(&filter(&root), 1000).is_some());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tree_over_the_fixed_cap_is_refused_under_a_high_fd_limit() {
+        let root = scratch("cap");
+        for n in 0..=MAX_WATCH {
+            fs::write(root.join(format!("f{n}.ts")), "x").unwrap();
+        }
+        assert!(Kq::open(&filter(&root), 1_048_576).is_none());
         let _ = fs::remove_dir_all(&root);
     }
 

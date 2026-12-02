@@ -5,6 +5,18 @@ All notable changes to this project are in this file.
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.12] - 2026-12-02
+
+This release stops the MCP server on macOS from filling the system file table.
+
+### Fixed
+
+- macOS: the file watch of `sieve mcp` keeps at most 8,192 files open. Above that count, it uses FSEvents. Before, one server could fill the system file table when the open-file limit was high, and other programs failed with `ENFILE`. At about 10,240 open files, git also failed to start, and the index then included files that `.gitignore` excludes.
+
+### Removed
+
+- Claude Code: a Bash `rg` or `grep` over code files no longer runs as `sieve find`. In real use the rewrite rarely fired. The Grep tool keeps its one note.
+
 ## [0.2.11] - 2026-11-10
 
 This release sends plain code searches through Sieve in Claude Code and OpenCode, and gives each git worktree its own index.

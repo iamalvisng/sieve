@@ -492,97 +492,7 @@ fn index_has_file_under(context_dir: &Path, prefix: &str) -> Option<bool> {
 /// call is compound, piped or redirected, a flag changes the meaning, the
 /// pattern is a regex, the target holds no indexed file, or the index is
 /// stale or absent.
-#[cfg(test)]
 pub(crate) fn pre_search(input: &Value, project_dir: &Path) -> Option<String> {
-    pre_search_plan(input, project_dir).map(|plan| plan.deny_text())
-}
-
-/// The `find` command that equals one plain search, with the `cd` the search
-/// runs after.
-#[derive(Debug, PartialEq)]
-pub(crate) struct FindPlan {
-    ignore_case: bool,
-    pattern: String,
-    /// The pattern is an identifier that `-w` matches as a whole word.
-    word: bool,
-    /// The root-relative folder or file, empty for the root.
-    scope: String,
-    /// The directory of a leading `cd <dir>`.
-    cd: Option<String>,
-}
-
-impl FindPlan {
-    /// The `find` command as the agent reads it.
-    fn display(&self) -> String {
-        let bin = crate::names::BIN;
-        let case = if self.ignore_case { " -i" } else { "" };
-        let pattern = &self.pattern;
-        let quoted = if self.word {
-            format!("\"\\b{pattern}\\b\"")
-        } else {
-            format!("--fixed \"{pattern}\"")
-        };
-        let scope = if self.scope.is_empty() {
-            String::new()
-        } else {
-            format!(" --in {}", self.scope)
-        };
-        format!("{bin} find{case} {quoted}{scope}")
-    }
-
-    /// The deny text for a search the host cannot rewrite.
-    pub(crate) fn deny_text(&self) -> String {
-        let bin = crate::names::BIN;
-        format!(
-            "[{bin}] Use: {}. {bin} find searches indexed code files only, and the same command sent again runs the raw search.",
-            self.display()
-        )
-    }
-
-    /// A shell command that runs `find` with the binary at `exe`. If `find`
-    /// prints nothing, or fails, the command runs `original` instead. If
-    /// `find` prints, the first line names the `find` command and says that
-    /// the same command sent again runs the raw search.
-    pub(crate) fn rewrite(&self, exe: &str, original: &str) -> String {
-        let mut find = format!("{} find", sh_quote(exe));
-        if self.ignore_case {
-            find.push_str(" -i");
-        }
-        if self.word {
-            find.push_str(&format!(
-                " {}",
-                sh_quote(&format!("\\b{}\\b", self.pattern))
-            ));
-        } else {
-            find.push_str(&format!(" --fixed {}", sh_quote(&self.pattern)));
-        }
-        if !self.scope.is_empty() {
-            find.push_str(&format!(" --in {}", sh_quote(&self.scope)));
-        }
-        let cd = self
-            .cd
-            .as_ref()
-            .map_or_else(String::new, |dir| format!("cd {} && ", sh_quote(dir)));
-        let note = format!(
-            "[{}] answered by: {} \u{b7} indexed code files only \u{b7} the same command sent again runs the raw search",
-            crate::names::BIN,
-            self.display()
-        );
-        format!(
-            "sieve_out=$({cd}{find} 2>/dev/null); if [ -n \"$sieve_out\" ]; then printf '%s\\n%s\\n' {} \"$sieve_out\"; else\n{{\n{original}\n}}\nfi",
-            sh_quote(&note)
-        )
-    }
-}
-
-/// Quotes one word for a POSIX shell: single quotes, and a quote inside the
-/// word closes, escapes and reopens the quotes.
-pub(crate) fn sh_quote(word: &str) -> String {
-    format!("'{}'", word.replace('\'', "'\\''"))
-}
-
-/// The plan behind [`pre_search`], or `None` on every doubt.
-pub(crate) fn pre_search_plan(input: &Value, project_dir: &Path) -> Option<FindPlan> {
     let tool_input = input.get("tool_input")?;
     let str_of = |key: &str| tool_input.get(key).and_then(Value::as_str);
     let mut cd = Cd::None;
@@ -710,16 +620,21 @@ pub(crate) fn pre_search_plan(input: &Value, project_dir: &Path) -> Option<FindP
         // `find` would print no hit for a folder of documents or scripts.
         return None;
     }
-    Some(FindPlan {
-        ignore_case,
-        pattern,
-        word,
-        scope: rel,
-        cd: match cd {
-            Cd::Dir(dir) => Some(dir),
-            _ => None,
-        },
-    })
+    let bin = crate::names::BIN;
+    let case = if ignore_case { " -i" } else { "" };
+    let quoted = if word {
+        format!("\"\\b{pattern}\\b\"")
+    } else {
+        format!("--fixed \"{pattern}\"")
+    };
+    let scope = if rel.is_empty() {
+        String::new()
+    } else {
+        format!(" --in {rel}")
+    };
+    Some(format!(
+        "[{bin}] Use: {bin} find{case} {quoted}{scope}. {bin} find searches indexed code files only, and the same command sent again runs the raw search."
+    ))
 }
 
 /// The `rg` type names whose whole file set the index holds. A type such as
@@ -2600,20 +2515,6 @@ crates/engine/src/handlers/group_01_handlers.rs
         for (command, want) in deny {
             let text = pre_bash(root, command).unwrap_or_else(|| panic!("denies: {command}"));
             assert!(text.contains(&want), "{command}\n{text}");
-            // The same row gives a rewrite that falls back to the original.
-            let input = pre_input(root, "Bash", serde_json::json!({"command": command}));
-            let plan = pre_search_plan(&input, root).expect("a plan");
-            let rewritten = plan.rewrite("/opt/sieve", command);
-            assert!(rewritten.contains("'/opt/sieve' find"), "{rewritten}");
-            assert!(
-                rewritten.ends_with(&format!("else\n{{\n{command}\n}}\nfi")),
-                "{rewritten}"
-            );
-            assert!(
-                rewritten.contains("answered by: [sieve]")
-                    || rewritten.contains("answered by: sieve find"),
-                "{rewritten}"
-            );
         }
         let pass = [
             "for p in a b; do rg -lw $p; done",
@@ -2656,58 +2557,6 @@ crates/engine/src/handlers/group_01_handlers.rs
         assert!(tool(serde_json::json!({"pattern": "total", "output_mode": "count"})).is_none());
         assert!(tool(serde_json::json!({"pattern": "total", "glob": "*.md"})).is_none());
         assert!(tool(serde_json::json!({"pattern": "total", "-A": 2})).is_none());
-    }
-
-    #[test]
-    fn test_pre_search_rewrite_keeps_the_cd_and_quotes_every_word() {
-        let dir = fixture("pre-rewrite");
-        let root = dir.0.as_path();
-        let plan_of = |command: &str| {
-            let input = pre_input(root, "Bash", serde_json::json!({"command": command}));
-            pre_search_plan(&input, root)
-        };
-        let plan = plan_of("cd crates && rg -w total engine").expect("a plan");
-        let text = plan.rewrite("/opt/it's/sieve", "cd crates && rg -w total engine");
-        assert!(
-            text.starts_with(
-                "sieve_out=$(cd 'crates' && '/opt/it'\\''s/sieve' find '\\btotal\\b' --in 'crates/engine' 2>/dev/null);"
-            ),
-            "{text}"
-        );
-        assert!(
-            text.contains("printf '%s\\n%s\\n' '[sieve] answered by: sieve find "),
-            "{text}"
-        );
-        assert!(
-            text.contains(" \u{b7} indexed code files only \u{b7} the same command sent again runs the raw search'"),
-            "{text}"
-        );
-        // A trailing comment or `;` in the original cannot break the wrapper.
-        for original in ["grep -rn total crates # note", "grep -rn total crates;"] {
-            let input = pre_input(root, "Bash", serde_json::json!({"command": original}));
-            let plan = pre_search_plan(&input, root).expect("a plan");
-            let exe = root.join("no-such-sieve");
-            // A missing `sieve` binary makes `find` fail, so the original runs.
-            let script = plan.rewrite(exe.to_str().expect("utf8"), original);
-            let ran = std::process::Command::new("sh")
-                .arg("-c")
-                .arg(&script)
-                .current_dir(root)
-                .output()
-                .expect("run sh");
-            assert!(ran.status.success(), "{original}: {script}");
-            let out = String::from_utf8_lossy(&ran.stdout);
-            assert!(out.contains("group_00_handlers.rs:"), "{original}: {out}");
-        }
-        // A word that the shell could split or expand never reaches a command.
-        for command in [
-            "rg 'two words' crates",
-            "rg \"a'b\" crates",
-            "rg total 'my dir'",
-        ] {
-            assert!(plan_of(command).is_none(), "{command}");
-        }
-        assert_eq!(sh_quote("a'b c"), "'a'\\''b c'");
     }
 
     #[test]
