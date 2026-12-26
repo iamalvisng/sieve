@@ -1,12 +1,9 @@
-//! The Rust crate table, the module tree and the name lookup. A call
-//! gets an exact target only when the lookup ends at exactly one free
-//! `fn`. Every doubt gives `Unknown`, and the call takes the capped name
-//! path in `resolve.rs`.
+//! Reads the Cargo manifests: the packages of a repo, their target root
+//! files, and the crates that each root file sees by name.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::extract::{RawEdge, RustRec};
-use crate::rust_items::{ImplFn, RItem, RKind};
+use crate::rust_crates::Locks;
 
 /// One Cargo package: its directory, its name, its edition and its target
 /// root files, all relative to the repo root.
@@ -20,9 +17,13 @@ pub struct RustPackage {
     pub edition: u16,
     /// The target root files (`src/lib.rs`, `src/bin/*.rs`, `tests/*.rs`, ...).
     pub roots: Vec<String>,
-    /// The crates each root file sees by name: the lib root file of
-    /// the crate, or `None` when the name is blocked.
+    /// The crates each root file sees by name: the lib root file of the
+    /// crate, the key of a locked crate version (see `rust_crates.rs`), or
+    /// `None` when the name is blocked.
     pub externs: BTreeMap<String, BTreeMap<String, Option<String>>>,
+    /// The crates of `[dev-dependencies]`. In a library, only its test
+    /// code can name them.
+    pub dev_externs: BTreeMap<String, Option<String>>,
 }
 
 /// Which table of a manifest holds a dependency.
@@ -43,6 +44,18 @@ pub(crate) struct Dep {
     workspace: bool,
     /// A rename, a target table, or an entry the scanner cannot read.
     blocked: bool,
+    /// An entry the scanner cannot read.
+    unreadable: bool,
+    /// The name of the package, when the key is another one.
+    package: Option<String>,
+}
+
+impl Dep {
+    /// The name in the code and the name of the package.
+    fn names(&self) -> (String, &str) {
+        let name = self.package.as_deref().unwrap_or(&self.key);
+        (self.key.replace('-', "_"), name)
+    }
 }
 
 /// What the line scanner reads from one `Cargo.toml`.
@@ -55,6 +68,8 @@ pub(crate) struct Manifest {
     /// Each declared target path with its kind.
     path_kinds: Vec<(String, &'static str)>,
     lib_name: Option<String>,
+    /// True for a crate of procedural macros. It exports nothing else.
+    macros_only: bool,
     /// True when the manifest has a `[workspace]` table.
     is_workspace: bool,
     deps: Vec<Dep>,
@@ -218,6 +233,7 @@ fn read_entry(m: &mut Manifest, section: &str, key: &str, value: &str) -> Option
             };
             m.path_kinds.push((p, kind));
         }
+        "lib" if matches!(key, "proc-macro" | "proc_macro") => m.macros_only = value == "true",
         "lib" if key == "name" => m.lib_name = Some(string_value(value)?),
         "workspace.package" if key == "edition" => m.ws_edition = string_value(value)?.parse().ok(),
         _ => {
@@ -318,6 +334,8 @@ fn read_dep(
                 path: None,
                 workspace: false,
                 blocked: target,
+                unreadable: false,
+                package: None,
             });
             m.deps.len() - 1
         }
@@ -333,11 +351,11 @@ fn read_dep(
             for part in split_top(body).into_iter().filter(|p| !p.trim().is_empty()) {
                 match part.split_once('=') {
                     Some((k, v)) => pairs.push((k.trim(), v.trim())),
-                    None => m.deps[at].blocked = true,
+                    None => m.deps[at].unreadable = true,
                 }
             }
         }
-        None if value.starts_with('{') => m.deps[at].blocked = true,
+        None if value.starts_with('{') => m.deps[at].unreadable = true,
         None => {}
     }
     let dep = &mut m.deps[at];
@@ -345,13 +363,18 @@ fn read_dep(
         match k {
             "path" => match string_value(v) {
                 Some(p) => dep.path = Some(p),
-                None => dep.blocked = true,
+                None => dep.unreadable = true,
             },
             "workspace" => dep.workspace = v == "true",
-            "package" => dep.blocked = true,
+            "package" => {
+                dep.blocked = true;
+                dep.package = string_value(v);
+                dep.unreadable |= dep.package.is_none();
+            }
             _ => {}
         }
     }
+    dep.blocked |= dep.unreadable;
 }
 
 /// Joins two posix paths; an empty left side gives the right side.
@@ -376,10 +399,6 @@ fn normalize(path: &str) -> Option<String> {
         }
     }
     Some(out.join("/"))
-}
-
-fn dirname(path: &str) -> String {
-    path.rsplit_once('/').map_or("", |(d, _)| d).to_string()
 }
 
 /// The package directories whose target root pattern matches file `f`,
@@ -420,7 +439,13 @@ fn target_dirs(f: &str) -> Vec<(String, &'static str)> {
 /// Builds the crate table from every `Cargo.toml` text (given with its
 /// directory) and the repo file list. A manifest with an unreadable line, or
 /// with no `[package]`, gives no package.
-pub fn packages(manifests: &[(String, String)], files: &[String]) -> Vec<RustPackage> {
+///
+/// `locks` tells the version of each crate that is not in the repo.
+pub fn packages(
+    manifests: &[(String, String)],
+    files: &[String],
+    locks: &Locks,
+) -> Vec<RustPackage> {
     let parsed: Vec<(&str, Manifest)> = manifests
         .iter()
         .filter_map(|(dir, text)| parse_manifest(text).map(|m| (dir.as_str(), m)))
@@ -456,6 +481,7 @@ pub fn packages(manifests: &[(String, String)], files: &[String]) -> Vec<RustPac
             edition,
             roots: Vec::new(),
             externs: BTreeMap::new(),
+            dev_externs: BTreeMap::new(),
         };
         pkgs.insert(dir, (pkg, m, roots));
     }
@@ -475,8 +501,11 @@ pub fn packages(manifests: &[(String, String)], files: &[String]) -> Vec<RustPac
         .map(|(dir, (pkg, m, roots))| {
             let mut pkg = pkg.clone();
             pkg.roots = roots.keys().cloned().collect();
+            let deps = locks.of_member(dir, &pkg.name);
+            let deps = |name: &str| deps.as_ref()?.key(name);
+            pkg.dev_externs = externs_of(dir, m, "test", &libs, &parsed, &deps);
             for (root, kind) in roots {
-                let seen = externs_of(dir, m, kind, &libs, &parsed);
+                let seen = externs_of(dir, m, kind, &libs, &parsed, &deps);
                 pkg.externs.insert(root.clone(), seen);
             }
             pkg
@@ -514,6 +543,7 @@ fn externs_of(
     kind: &str,
     libs: &LibTable,
     parsed: &[(&str, Manifest)],
+    locked: &dyn Fn(&str) -> Option<String>,
 ) -> BTreeMap<String, Option<String>> {
     let allowed: &[DepScope] = match kind {
         "lib" | "bin" => &[DepScope::Normal],
@@ -531,7 +561,9 @@ fn externs_of(
             .or_insert(root);
     };
     for d in m.deps.iter().filter(|d| allowed.contains(&d.scope)) {
-        add(d.key.replace('-', "_"), dep_root(dir, d, libs, parsed));
+        let root = dep_root(dir, d, libs, parsed);
+        let root = root.or_else(|| locked(outside_name(dir, d, parsed)?));
+        add(d.names().0, root);
     }
     if matches!(kind, "bin" | "test" | "example" | "bench") {
         if let Some((_, name, root)) = libs.iter().find(|(d, _, _)| d == dir) {
@@ -541,6 +573,70 @@ fn externs_of(
     seen
 }
 
+/// The entry of the workspace table that dependency `d` of package `dir`
+/// takes, with the directory of the workspace.
+fn workspace_dep<'m>(
+    dir: &str,
+    d: &Dep,
+    parsed: &'m [(&'m str, Manifest)],
+) -> Option<(&'m str, &'m Dep)> {
+    parsed
+        .iter()
+        .filter(|(_, w)| w.is_workspace)
+        .filter(|(wd, _)| wd.is_empty() || dir == *wd || dir.starts_with(&format!("{wd}/")))
+        .filter_map(|(wd, w)| {
+            let mut deps = w.deps.iter();
+            let dep = deps.find(|x| x.scope == DepScope::Workspace && x.key == d.key)?;
+            Some((*wd, dep))
+        })
+        .max_by_key(|(wd, _)| wd.len())
+}
+
+/// The package name of a dependency that is not in the repo.
+fn outside_name<'m>(dir: &str, d: &'m Dep, parsed: &'m [(&'m str, Manifest)]) -> Option<&'m str> {
+    let from = if d.workspace {
+        workspace_dep(dir, d, parsed)?.1
+    } else {
+        d
+    };
+    (!d.unreadable && !from.unreadable && from.path.is_none()).then(|| from.names().1)
+}
+
+/// What the manifest of a crate in the registry says.
+pub struct CrateManifest {
+    pub edition: u16,
+    pub macros_only: bool,
+    /// The path of the lib root file and the name of the lib.
+    pub lib: String,
+    pub lib_name: String,
+    /// Each dependency of the library: its name in the code and its package.
+    pub deps: Vec<(String, String)>,
+}
+
+/// Reads the manifest of a crate in the registry.
+pub fn crate_manifest(text: &str) -> Option<CrateManifest> {
+    let m = parse_manifest(text)?;
+    let lib = m.path_kinds.iter().find(|(_, kind)| *kind == "lib");
+    let deps = m.deps.iter();
+    let deps = deps.filter(|d| d.scope == DepScope::Normal && !d.unreadable);
+    let mut deps: Vec<(String, String)> = deps
+        .map(|d| (d.names().0, d.names().1.to_string()))
+        .collect();
+    deps.sort();
+    deps.dedup();
+    Some(CrateManifest {
+        edition: match m.edition {
+            EditionSpec::Year(y) => y,
+            EditionSpec::Unset => 2015,
+            EditionSpec::Workspace => return None,
+        },
+        macros_only: m.macros_only,
+        lib: normalize(lib.map_or("src/lib.rs", |(p, _)| p))?,
+        lib_name: m.lib_name.or(m.name)?.replace('-', "_"),
+        deps,
+    })
+}
+
 /// The lib root file that dependency `d` of package `dir` names, if exactly
 /// one in-repo package with that lib name sits at the `path`.
 fn dep_root(dir: &str, d: &Dep, libs: &LibTable, parsed: &[(&str, Manifest)]) -> Option<String> {
@@ -548,18 +644,7 @@ fn dep_root(dir: &str, d: &Dep, libs: &LibTable, parsed: &[(&str, Manifest)]) ->
         return None;
     }
     let (base, path) = if d.workspace {
-        let (wdir, w) = parsed
-            .iter()
-            .filter(|(_, w)| w.is_workspace)
-            .filter(|(wd, _)| wd.is_empty() || dir == *wd || dir.starts_with(&format!("{wd}/")))
-            .filter_map(|(wd, w)| {
-                let dep = w
-                    .deps
-                    .iter()
-                    .find(|x| x.scope == DepScope::Workspace && x.key == d.key)?;
-                Some((*wd, dep))
-            })
-            .max_by_key(|(wd, _)| wd.len())?;
+        let (wdir, w) = workspace_dep(dir, d, parsed)?;
         if w.blocked {
             return None;
         }
@@ -572,573 +657,6 @@ fn dep_root(dir: &str, d: &Dep, libs: &LibTable, parsed: &[(&str, Manifest)]) ->
     let mut named = libs.iter().filter(|(_, n, _)| *n == name);
     match (named.next(), named.next()) {
         (Some((ldir, _, root)), None) if *ldir == target => Some(root.clone()),
-        _ => None,
-    }
-}
-
-/// A module key: the file and the inline `mod` chain inside it.
-type Mk = (String, Vec<String>);
-
-struct Info {
-    root: String,
-    parent: Option<Mk>,
-}
-
-/// The module tree and the module-level items of a repo's Rust files.
-#[derive(Default)]
-pub struct RustIndex {
-    items: HashMap<Mk, Vec<RItem>>,
-    info: HashMap<Mk, Info>,
-    visits: HashMap<String, u32>,
-    child_files: HashMap<(Mk, String), String>,
-    editions: HashMap<String, u16>,
-    files: HashSet<String>,
-    /// For each target root file, the crates it names.
-    externs: HashMap<String, BTreeMap<String, Option<String>>>,
-}
-
-/// What the lookup of one call gives.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    /// Exactly one free `fn`, by node id.
-    Target(String),
-    /// A renamed `use` binds the name and the lookup failed: no edge at all.
-    Drop,
-    /// No proof: the call keeps the capped name path.
-    Unknown,
-}
-
-const MAX_DEPTH: u32 = 8;
-const MAX_LOOKUPS: u32 = 256;
-const MAX_TREE: u32 = 32;
-
-impl RustIndex {
-    /// Reads the file records in `raw` and walks the module tree from every
-    /// target root of `pkgs`.
-    pub fn build(raw: &[RawEdge], pkgs: &[RustPackage]) -> Self {
-        let mut ix = Self::default();
-        if pkgs.is_empty() {
-            return ix;
-        }
-        for e in raw {
-            let Some(RustRec::File { items }) = &e.rust else {
-                continue;
-            };
-            ix.files.insert(e.file.clone());
-            ix.items.entry((e.file.clone(), Vec::new())).or_default();
-            for it in items {
-                ix.items
-                    .entry((e.file.clone(), it.mods.clone()))
-                    .or_default()
-                    .push(it.clone());
-            }
-        }
-        for p in pkgs {
-            for (root, seen) in &p.externs {
-                ix.externs.insert(root.clone(), seen.clone());
-            }
-            for r in &p.roots {
-                if ix.files.contains(r) {
-                    ix.editions.insert(r.clone(), p.edition);
-                    ix.enter(r, dirname(r), r, None, 0);
-                }
-            }
-        }
-        ix
-    }
-
-    fn enter(&mut self, file: &str, dir: String, root: &str, parent: Option<Mk>, depth: u32) {
-        let visits = self.visits.entry(file.to_string()).or_default();
-        *visits += 1;
-        // A file reached twice has no module. Its second walk voids its
-        // children; a third walk adds nothing.
-        if depth <= MAX_TREE && *visits <= 2 {
-            self.module(file, Vec::new(), dir, root, parent, depth);
-        }
-    }
-
-    fn module(
-        &mut self,
-        file: &str,
-        mods: Vec<String>,
-        dir: String,
-        root: &str,
-        parent: Option<Mk>,
-        depth: u32,
-    ) {
-        let mk = (file.to_string(), mods.clone());
-        self.info.entry(mk.clone()).or_insert(Info {
-            root: root.to_string(),
-            parent,
-        });
-        let kids: Vec<(String, bool, Option<String>)> = self
-            .items
-            .get(&mk)
-            .map(|v| {
-                v.iter()
-                    .filter_map(|i| match &i.kind {
-                        RKind::Mod { name, inline, path } => {
-                            Some((name.clone(), *inline, path.clone()))
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        for (name, inline, path) in kids {
-            if inline {
-                if path.is_none() {
-                    let mut inner = mods.clone();
-                    inner.push(name.clone());
-                    let sub = join(&dir, &name);
-                    self.module(file, inner, sub, root, Some(mk.clone()), depth + 1);
-                }
-                continue;
-            }
-            let cands: Vec<(String, String)> = match path {
-                Some(_) if !mods.is_empty() => continue,
-                Some(p) => {
-                    let Some(f) = normalize(&join(&dirname(file), &p)) else {
-                        continue;
-                    };
-                    let d = dirname(&f);
-                    vec![(f, d)]
-                }
-                None => {
-                    let sub = join(&dir, &name);
-                    vec![
-                        (format!("{sub}.rs"), sub.clone()),
-                        (format!("{sub}/mod.rs"), sub),
-                    ]
-                }
-            };
-            let present: Vec<&(String, String)> = cands
-                .iter()
-                .filter(|(f, _)| self.files.contains(f))
-                .collect();
-            if let [(g, gdir)] = present[..] {
-                let (g, gdir) = (g.clone(), gdir.clone());
-                self.child_files.insert((mk.clone(), name), g.clone());
-                self.enter(&g, gdir, root, Some(mk.clone()), depth + 1);
-            }
-        }
-    }
-
-    /// True when `mk` is a module of a file that exactly one root reaches once.
-    fn live(&self, mk: &Mk) -> bool {
-        self.info.contains_key(mk) && self.visits.get(&mk.0) == Some(&1)
-    }
-
-    fn child(&self, mk: &Mk, name: &str) -> Option<Mk> {
-        let items = self.items.get(mk)?;
-        let item = items.iter().find_map(|i| match &i.kind {
-            RKind::Mod {
-                name: n, inline, ..
-            } if n == name => Some(*inline),
-            _ => None,
-        })?;
-        let child = if item {
-            let mut m = mk.1.clone();
-            m.push(name.to_string());
-            (mk.0.clone(), m)
-        } else {
-            (
-                self.child_files
-                    .get(&(mk.clone(), name.to_string()))?
-                    .clone(),
-                Vec::new(),
-            )
-        };
-        self.live(&child).then_some(child)
-    }
-
-    fn is_ancestor(&self, t: &Mk, m: &Mk) -> bool {
-        let mut cur = Some(m.clone());
-        while let Some(c) = cur {
-            if &c == t {
-                return true;
-            }
-            cur = self.info.get(&c).and_then(|i| i.parent.clone());
-        }
-        false
-    }
-
-    /// The id of the one inherent `fn f` of the struct, enum or union
-    /// that `prefix` names, or `None` when any doubt remains.
-    fn type_assoc(&self, m: &Mk, prefix: &[String], f: &str, generic: bool) -> Option<String> {
-        let mut walk = Walk {
-            ix: self,
-            budget: MAX_LOOKUPS,
-            stack: Vec::new(),
-        };
-        let Res::Ty(tm, tname) = walk.resolve_path(m, prefix, Ns::Type, 0) else {
-            return None;
-        };
-        let root = &self.info.get(&tm)?.root;
-        if self.has_macro(&tm) {
-            return None;
-        }
-        let is_variant = self.items.get(&tm)?.iter().any(|i| {
-            matches!(&i.kind, RKind::Adt { name, variants, .. }
-                if *name == tname && variants.iter().any(|v| v == f))
-        });
-        if is_variant {
-            return None;
-        }
-        let mut found: Vec<(&ImplFn, &Mk)> = Vec::new();
-        let mut blocks = 0;
-        for (mk, items) in &self.items {
-            for it in items {
-                let RKind::Impl {
-                    ty,
-                    tr,
-                    opaque,
-                    fns,
-                } = &it.kind
-                else {
-                    continue;
-                };
-                if generic && !*tr && ty.last() == Some(&tname) {
-                    blocks += 1;
-                }
-                if !fns.iter().any(|x| x.name == f) {
-                    continue;
-                }
-                if !self.live(mk) {
-                    // A file that two roots reach has no module: any doubt blocks.
-                    if self.visits.get(&mk.0).is_some_and(|v| *v >= 2) {
-                        return None;
-                    }
-                    continue;
-                }
-                if self.info.get(mk)?.root != *root {
-                    continue;
-                }
-                if *opaque || ty.is_empty() {
-                    return None;
-                }
-                let mut w = Walk {
-                    ix: self,
-                    budget: MAX_LOOKUPS,
-                    stack: Vec::new(),
-                };
-                match w.resolve_path(mk, ty, Ns::Type, 0) {
-                    Res::Ty(a, b) if a == tm && b == tname => {}
-                    Res::Ty(..) | Res::Zero => continue,
-                    _ => return None,
-                }
-                if *tr || it.cfg || self.has_macro(mk) {
-                    return None;
-                }
-                found.extend(fns.iter().filter(|x| x.name == f).map(|x| (x, mk)));
-            }
-        }
-        let [(one, imk)] = found[..] else {
-            return None;
-        };
-        if generic && blocks > 1 {
-            return None;
-        }
-        // A private fn is visible in the impl module and its descendants only.
-        let seen = one.public || self.is_ancestor(imk, m);
-        (!one.cfg && seen).then(|| one.id.clone())
-    }
-
-    fn has_macro(&self, mk: &Mk) -> bool {
-        self.items
-            .get(mk)
-            .is_some_and(|v| v.iter().any(|i| i.kind == RKind::Macro))
-    }
-
-    /// Looks up the callee `path` of a call made in module (`file`, `mods`).
-    pub fn resolve_call(
-        &self,
-        file: &str,
-        mods: &[String],
-        path: &[String],
-        generic: bool,
-    ) -> Outcome {
-        let m: Mk = (file.to_string(), mods.to_vec());
-        let (Some(first), true) = (path.first(), self.live(&m)) else {
-            return Outcome::Unknown;
-        };
-        let mut walk = Walk {
-            ix: self,
-            budget: MAX_LOOKUPS,
-            stack: Vec::new(),
-        };
-        let res = if path.len() == 1 {
-            walk.lookup(&m, first, Ns::Value, false, 0)
-        } else {
-            walk.resolve_path(&m, path, Ns::Value, 0)
-        };
-        if let Res::Fn(id) = res {
-            return Outcome::Target(id);
-        }
-        if let Some(id) = path
-            .len()
-            .checked_sub(1)
-            .filter(|n| *n > 0)
-            .and_then(|n| self.type_assoc(&m, &path[..n], &path[n], generic))
-        {
-            return Outcome::Target(id);
-        }
-        let renamed = self.items.get(&m).is_some_and(|v| {
-            v.iter().any(|i| {
-                matches!(&i.kind, RKind::Use { path: p, local, .. }
-                    if local == first && p.last() != Some(first))
-            })
-        });
-        if renamed {
-            Outcome::Drop
-        } else {
-            Outcome::Unknown
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Ns {
-    Value,
-    Type,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-enum Res {
-    Fn(String),
-    Mod(Mk),
-    /// A struct, enum or union: the module that holds it and its name.
-    Ty(Mk, String),
-    Other,
-    Zero,
-    Stop,
-    /// The lookup asked for a key that is still in progress.
-    Cycle,
-}
-
-struct Walk<'a> {
-    ix: &'a RustIndex,
-    budget: u32,
-    stack: Vec<(Mk, String, Ns, bool)>,
-}
-
-impl Walk<'_> {
-    /// L(m, name, ns): items, then `use` bindings, then globs.
-    fn lookup(&mut self, m: &Mk, name: &str, ns: Ns, pub_only: bool, depth: u32) -> Res {
-        if depth > MAX_DEPTH || self.budget == 0 {
-            return Res::Stop;
-        }
-        self.budget -= 1;
-        let key = (m.clone(), name.to_string(), ns, pub_only);
-        if self.stack.contains(&key) {
-            return Res::Cycle;
-        }
-        self.stack.push(key);
-        let res = self.lookup_in(m, name, ns, pub_only, depth);
-        self.stack.pop();
-        res
-    }
-
-    fn lookup_in(&mut self, m: &Mk, name: &str, ns: Ns, pub_only: bool, depth: u32) -> Res {
-        let ix = self.ix;
-        if !ix.live(m) {
-            return Res::Stop;
-        }
-        let Some(items) = ix.items.get(m) else {
-            return Res::Zero;
-        };
-        let mut found: Vec<Res> = Vec::new();
-        let mut macro_in = false;
-        let mut cycle = false;
-        for it in items {
-            let hit = match &it.kind {
-                RKind::Macro => {
-                    macro_in = true;
-                    continue;
-                }
-                RKind::Use {
-                    path,
-                    local,
-                    modonly,
-                } if local == name => {
-                    if pub_only && !it.public {
-                        continue;
-                    }
-                    if it.cfg {
-                        return Res::Stop;
-                    }
-                    if *modonly && ns == Ns::Value {
-                        continue;
-                    }
-                    match self.resolve_path(m, path, ns, depth + 1) {
-                        // An explicit `use` shadows every glob, so a failed one stops.
-                        Res::Zero => {
-                            // It may bind the other namespace only.
-                            let other = if ns == Ns::Value { Ns::Type } else { Ns::Value };
-                            if self.resolve_path(m, path, other, depth + 1) == Res::Zero {
-                                return Res::Stop;
-                            }
-                            continue;
-                        }
-                        // The path runs through the name being looked up. An item
-                        // with that name then settles it, since both cannot bind.
-                        Res::Cycle => {
-                            cycle = true;
-                            continue;
-                        }
-                        r => r,
-                    }
-                }
-                kind => match item_res(ix, m, kind, name, ns) {
-                    Some(r) if !(pub_only && !it.public) => {
-                        if it.cfg {
-                            return Res::Stop;
-                        }
-                        r
-                    }
-                    _ => continue,
-                },
-            };
-            found.push(hit);
-        }
-        if found.contains(&Res::Stop) || found.len() > 1 || (cycle && found.is_empty()) {
-            return Res::Stop;
-        }
-        if let Some(r) = found.pop() {
-            return r;
-        }
-        let globs: Vec<&RItem> = items
-            .iter()
-            .filter(|i| matches!(&i.kind, RKind::Use { local, .. } if local == "*"))
-            .filter(|i| !pub_only || i.public)
-            .collect();
-        if globs.is_empty() {
-            return Res::Zero;
-        }
-        if macro_in {
-            return Res::Stop;
-        }
-        let mut outs: Vec<Res> = Vec::new();
-        for g in globs {
-            let RKind::Use { path, .. } = &g.kind else {
-                return Res::Stop;
-            };
-            if g.cfg {
-                return Res::Stop;
-            }
-            let Res::Mod(t) = self.resolve_path(m, path, Ns::Type, depth + 1) else {
-                return Res::Stop;
-            };
-            if ix.has_macro(&t) {
-                return Res::Stop;
-            }
-            let anc = ix.is_ancestor(&t, m);
-            match self.lookup(&t, name, ns, pub_only || !anc, depth + 1) {
-                Res::Stop | Res::Cycle => return Res::Stop,
-                Res::Zero => {}
-                r => {
-                    if !outs.contains(&r) {
-                        outs.push(r);
-                    }
-                }
-            }
-        }
-        match (outs.pop(), outs.is_empty()) {
-            (None, _) => Res::Zero,
-            (Some(r), true) => r,
-            _ => Res::Stop,
-        }
-    }
-
-    /// Walks a path from module `m`. The last segment is looked
-    /// up in namespace `ns`; every segment before it must be a module.
-    fn resolve_path(&mut self, m: &Mk, path: &[String], ns: Ns, depth: u32) -> Res {
-        let ix = self.ix;
-        let (Some(first), Some(info)) = (path.first(), ix.info.get(m)) else {
-            return Res::Stop;
-        };
-        let mut i = 1;
-        // True once the walk crossed into another crate: from there on
-        // only `pub` items and `pub use` re-exports are visible.
-        let mut outside = false;
-        let mut cur = match first.as_str() {
-            "crate" => (info.root.clone(), Vec::new()),
-            "self" => m.clone(),
-            "super" => {
-                let mut cur = m.clone();
-                i = 0;
-                while path.get(i).map(String::as_str) == Some("super") {
-                    let Some(up) = ix.info.get(&cur).and_then(|x| x.parent.clone()) else {
-                        return Res::Stop;
-                    };
-                    cur = up;
-                    i += 1;
-                }
-                cur
-            }
-            seg => {
-                let modern = ix.editions.get(&info.root).is_some_and(|y| *y >= 2018);
-                if !modern {
-                    return Res::Stop;
-                }
-                if path.len() == 1 {
-                    return self.lookup(m, seg, ns, false, depth + 1);
-                }
-                match self.lookup(m, seg, Ns::Type, false, depth + 1) {
-                    Res::Mod(k) => k,
-                    Res::Cycle => return Res::Cycle,
-                    Res::Zero => {
-                        // An item macro can define a shadowing `mod` or `use`.
-                        if ix.has_macro(m) {
-                            return Res::Stop;
-                        }
-                        let lib = ix.externs.get(&info.root).and_then(|e| e.get(seg));
-                        let Some(Some(lib)) = lib else {
-                            return Res::Stop;
-                        };
-                        outside = true;
-                        (lib.clone(), Vec::new())
-                    }
-                    _ => return Res::Stop,
-                }
-            }
-        };
-        if i >= path.len() {
-            return if ns == Ns::Type {
-                Res::Mod(cur)
-            } else {
-                Res::Zero
-            };
-        }
-        let last = path.len() - 1;
-        for seg in &path[i..last] {
-            match self.lookup(&cur, seg, Ns::Type, outside, depth) {
-                Res::Mod(k) => cur = k,
-                Res::Cycle => return Res::Cycle,
-                _ => return Res::Stop,
-            }
-        }
-        self.lookup(&cur, &path[last], ns, outside, depth)
-    }
-}
-
-/// The result of one non-`use` item for `name` in `ns`, if it binds it.
-fn item_res(ix: &RustIndex, m: &Mk, kind: &RKind, name: &str, ns: Ns) -> Option<Res> {
-    match kind {
-        RKind::Fn { name: n, id } if ns == Ns::Value && n == name => Some(Res::Fn(id.clone())),
-        RKind::Value { name: n } if ns == Ns::Value && n == name => Some(Res::Other),
-        RKind::Type { name: n } if ns == Ns::Type && n == name => Some(Res::Other),
-        RKind::Both { name: n } if n == name => Some(Res::Other),
-        RKind::Adt { name: n, both, .. } if n == name => Some(if ns == Ns::Type {
-            Res::Ty(m.clone(), name.to_string())
-        } else if *both {
-            Res::Other
-        } else {
-            return None;
-        }),
-        RKind::Mod { name: n, .. } if ns == Ns::Type && n == name => {
-            Some(ix.child(m, name).map_or(Res::Stop, Res::Mod))
-        }
         _ => None,
     }
 }

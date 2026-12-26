@@ -56,7 +56,23 @@ handleHMRUpdate  fn  packages/vite/src/node/server/hmr.ts:411-679
 ```
 
 Each edge has a confidence, Extracted or Inferred. See
-[ADR 0002](../adr/adr-0002-exact-cross-file-links.md).
+[ADR 0002](../adr/adr-0002-exact-cross-file-links.md). A row that rests on an
+Inferred link ends with ` · guess`. A row at a deeper hop is exact only when
+every link on its path is Extracted. The last line then reads
+`1 exact, 2 guessed callers`, or `2 guessed callers` when no row is exact.
+With `--json`, each hit has a `confidence` of `extracted` or `inferred`.
+
+When the code uses the name in a place that Sieve could not link, the answer
+lists those lines after the callers:
+
+```
+2 uses of greet in 2 files are not linked — the index cannot prove their target, so this answer can be incomplete
+  ts/calls.ts:11  b.greet();
+  ts/derived.ts:9  return super.greet();
+```
+
+This covers Rust, TypeScript, JavaScript and Python. With `--json`, the key
+`unlinked` holds these uses.
 
 Flags: `--direction <in|out>` (`out` lists callees), `-d/--depth <n|all>`, `--in`, `--json`.
 

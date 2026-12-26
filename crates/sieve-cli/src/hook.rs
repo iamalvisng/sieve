@@ -4160,6 +4160,30 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_with_unlinked_uses_is_one_lookup_and_saves_nothing() {
+        let dir = TempDir::new("lookup-unlinked");
+        for (n, line) in [
+            "\u{1f3af} 3 uses not linked",
+            "\u{1f3af} 2 exact callers \u{b7} 3 uses not linked",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let text = format!("x  fn  a.ts:1-2\n\n3 uses of x are not linked\n{line}\n");
+            assert_eq!(sum_savings_footers(&text), 0);
+            let event = serde_json::json!({
+                "session_id": "s1", "tool_name": "Bash",
+                "tool_input": {"command": "sieve callers x"},
+                "tool_response": {"stdout": text},
+            });
+            handle_tool_use(&event, &dir.path);
+            let session = read_session(&dir.path, "s1");
+            assert_eq!(session.tool_reads, n as u64 + 1);
+            assert_eq!(session.saved_tokens, 0);
+        }
+    }
+
+    #[test]
     fn a_sieve_local_command_counts_as_a_sieve_call() {
         for command in [
             ".claude/bin/sieve-local find foo",

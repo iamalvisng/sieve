@@ -1,6 +1,10 @@
 greet  method  ts/base.ts:6-8
 1 caller · 2 within 2 hops
-└─ area  method  ts/derived.ts:4-6
+└─ area  method  ts/derived.ts:4-6 · guess
    │  5: return this.greet().length;
-   └─ outer  fn  ts/calls.ts:7-19
-🎯 2 exact callers
+   └─ outer  fn  ts/calls.ts:7-19 · guess
+
+2 uses of greet in 2 files are not linked — the index cannot prove their target, so this answer can be incomplete
+  ts/calls.ts:11  b.greet();
+  ts/derived.ts:9  return super.greet();
+🎯 2 guessed callers · 2 uses not linked

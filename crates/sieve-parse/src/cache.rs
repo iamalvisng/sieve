@@ -17,7 +17,7 @@ use crate::extract::RawEdge;
 
 /// The version this build writes and expects to read back. Version 30
 /// added the comment bag to each file entry.
-pub const CACHE_VERSION: u32 = 30;
+pub const CACHE_VERSION: u32 = 31;
 
 /// The most recent extract cache files Sieve keeps per context directory.
 const KEPT_CACHES: usize = 2;
@@ -134,7 +134,7 @@ pub fn write_cache(path: &Path, cache: &ExtractCache) -> io::Result<()> {
     }
     fs::rename(&tmp_path, path)?;
 
-    prune_caches(dir)
+    prune(dir, "extract.")
 }
 
 /// The entry count from which `cache_pieces` uses threads.
@@ -193,13 +193,15 @@ fn cache_pieces(cache: &ExtractCache) -> io::Result<Vec<Vec<u8>>> {
     Ok(pieces)
 }
 
-fn prune_caches(dir: &Path) -> io::Result<()> {
+/// Keeps the newest [`KEPT_CACHES`] files whose name starts with `start` and
+/// ends with `.json`.
+pub(crate) fn prune(dir: &Path, start: &str) -> io::Result<()> {
     let mut entries: Vec<(PathBuf, SystemTime)> = Vec::new();
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if !(name.starts_with("extract.") && name.ends_with(".json")) {
+        if !(name.starts_with(start) && name.ends_with(".json")) {
             continue;
         }
         let metadata = entry.metadata()?;

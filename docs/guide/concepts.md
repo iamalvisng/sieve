@@ -31,7 +31,8 @@ radius of a change is the set of symbols that depend on the changed lines.
 ## Exact links
 
 An Extracted link is a call that Sieve proves has one target. An Inferred
-link is a call that Sieve matches by name or by a weaker rule. For TypeScript,
+link is a call that Sieve matches by name or by a weaker rule. `sieve callers`
+marks a caller that rests on an Inferred link with `guess`. For TypeScript,
 JavaScript, Rust and Python, Sieve marks a call Extracted only after it follows
 the scopes, the imports and the module tree to exactly one definition. If it
 finds none or two, the link stays Inferred. An outside oracle checks the proofs:

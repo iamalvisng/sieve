@@ -113,13 +113,26 @@ pub fn answer_line(label: &str, saved: u64) -> String {
 /// The mark that opens every answer line.
 const MARK: &str = "\u{1f3af}";
 
-/// The answer line of `callers` and `trace_calls`: `n` exact callers, and
-/// the saving against `baseline_chars` of whole-word grep output.
-pub fn callers_line(n: usize, baseline_chars: u64, body: &str) -> String {
+/// The answer line of `callers` and `trace_calls`: the count of exact and
+/// guessed callers out of `n`, and the saving against `baseline_chars` of
+/// whole-word grep output. `guessed` counts the callers among `n` that rest
+/// on a guessed link.
+pub fn callers_line(n: usize, guessed: usize, baseline_chars: u64, body: &str) -> String {
     answer_line(
-        &format!("{n} exact callers"),
+        &callers_label(n, guessed),
         saved_tokens(baseline_chars, body),
     )
+}
+
+/// The caller count of an answer line: exact and guessed callers apart.
+/// `guessed` counts the callers among `n` that rest on a guessed link.
+pub fn callers_label(n: usize, guessed: usize) -> String {
+    let exact = n.saturating_sub(guessed);
+    match (exact, guessed) {
+        (_, 0) => format!("{exact} exact callers"),
+        (0, _) => format!("{guessed} guessed callers"),
+        _ => format!("{exact} exact, {guessed} guessed callers"),
+    }
 }
 
 /// The answer line of `skeleton` and `file_api`: `n` signatures, and the
@@ -337,7 +350,7 @@ mod tests {
     fn each_command_line_has_its_label() {
         let body = "x".repeat(40);
         assert_eq!(
-            callers_line(13, 7_640, &body),
+            callers_line(13, 0, 7_640, &body),
             "\u{1f3af} 13 exact callers \u{b7} ~1.9k tokens saved"
         );
         assert_eq!(
@@ -348,7 +361,7 @@ mod tests {
             def_line("run", 440, &body),
             "\u{1f3af} exact body of run \u{b7} ~100 tokens saved"
         );
-        assert_eq!(callers_line(2, 40, &body), "\u{1f3af} 2 exact callers");
+        assert_eq!(callers_line(2, 0, 40, &body), "\u{1f3af} 2 exact callers");
         assert_eq!(hits_line(9, 4, 40, &body), "\u{1f3af} 9 hits in 4 symbols");
         assert_eq!(ranked_line(5, 40, &body), "\u{1f3af} 5 ranked hits");
         assert_eq!(
@@ -360,6 +373,24 @@ mod tests {
             "\u{1f3af} 5 ranked hits \u{b7} ~100 tokens saved"
         );
         assert_eq!(rename_line(3), "\u{1f3af} 3 files \u{b7} 0 unproven edits");
+    }
+
+    #[test]
+    fn the_callers_line_tells_exact_from_guessed() {
+        assert_eq!(callers_line(0, 0, 0, ""), "\u{1f3af} 0 exact callers");
+        assert_eq!(callers_line(3, 0, 0, ""), "\u{1f3af} 3 exact callers");
+        assert_eq!(
+            callers_line(3, 2, 0, ""),
+            "\u{1f3af} 1 exact, 2 guessed callers"
+        );
+        assert_eq!(callers_line(2, 2, 0, ""), "\u{1f3af} 2 guessed callers");
+        let body = "x".repeat(40);
+        let lines = format!(
+            "{}\n{}\n",
+            callers_line(3, 2, 7_640, &body),
+            callers_line(2, 2, 7_640, &body)
+        );
+        assert_eq!(sum_answer_lines(&lines), 1_900 + 1_900);
     }
 
     #[test]

@@ -40,7 +40,7 @@ use sieve_parse::{
     claims, extractor_stamp, fresh_entry, link_entries_moving, walk_files, Extractors, ScopeMemo,
 };
 use sieve_query::ask::DocStep;
-use sieve_query::callers::{word_grep_chars_indexed, GraphIndex, WordIndex};
+use sieve_query::callers::{word_grep_indexed, GraphIndex, WordGrep, WordIndex};
 
 #[cfg(target_os = "macos")]
 mod kq;
@@ -1137,6 +1137,7 @@ impl Warm {
         }
         let Ok((graph, moved)) = link_entries_moving(
             &self.root,
+            &self.context_dir,
             &parts.files,
             &mut parts.cache,
             &prior,
@@ -1713,15 +1714,15 @@ pub(crate) fn doc_steps(root: &Path, context_dir: &Path) -> Vec<Arc<DocStep>> {
         .unwrap_or_default()
 }
 
-/// The `word_grep_chars` figure for one name, from the word index when this
-/// pair has one, else from the disk scan.
-pub(crate) fn word_chars(root: &Path, context_dir: &Path, graph: &Graph, name: &str) -> u64 {
+/// The word grep of one name (its chars and its files), from the word index
+/// when this pair has one, else from the disk scan.
+pub(crate) fn word_grep(root: &Path, context_dir: &Path, graph: &Graph, name: &str) -> WordGrep {
     let warms = WARMS.lock().unwrap_or_else(PoisonError::into_inner);
     let index = warms
         .iter()
         .find(|w| w.root == root && w.context_dir == context_dir)
         .and_then(|w| w.words.as_ref());
-    word_grep_chars_indexed(index, graph, root, name)
+    word_grep_indexed(index, graph, root, name)
 }
 
 /// Drops the warm state of one pair, and so its watcher.
@@ -2443,6 +2444,29 @@ mod tests {
     }
 
     #[test]
+    fn a_rust_return_type_change_moves_the_link_of_another_file() {
+        parity(
+            "p-rust-type",
+            &[
+                (
+                    "Cargo.toml",
+                    "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                (
+                    "src/lib.rs",
+                    "pub mod make;\npub mod user;\npub struct A;\nimpl A { pub fn go(&self) {} }\npub struct B;\nimpl B { pub fn go(&self) {} }\n",
+                ),
+                ("src/make.rs", "use crate::*;\npub fn make() -> A { todo!() }\n"),
+                ("src/user.rs", "pub fn u() { crate::make::make().go(); }\n"),
+            ],
+            &[(
+                "src/make.rs",
+                Some("use crate::*;\npub fn make() -> B { todo!() }\n"),
+            )],
+        );
+    }
+
+    #[test]
     fn a_ts_export_star_patches_and_equals_a_full_build() {
         parity(
             "p-star",
@@ -2678,6 +2702,76 @@ mod tests {
         forget(&root, &ctx);
     }
 
+    const UNLINKED_FILES: [(&str, &str); 2] = [
+        ("base.ts", "export class Base {\n  greet() {\n    return 1;\n  }\n}\n"),
+        (
+            "use.ts",
+            "export function runIt(b) {\n  return b.greet();\n}\n\nexport function lone() {\n  return 2;\n}\n",
+        ),
+    ];
+
+    fn answer(root: &Path, ctx: &Path, symbol: &str, direction: &str) -> String {
+        call(
+            "sieve_trace_calls",
+            &json!({ "symbol": symbol, "direction": direction }),
+            root,
+            ctx,
+        )
+        .0
+    }
+
+    #[test]
+    fn a_call_with_no_link_gives_the_note_and_its_label() {
+        let (_s, root, ctx) = fixture("unlinked-note", &UNLINKED_FILES);
+        let text = answer(&root, &ctx, "greet", "in");
+        forget(&root, &ctx);
+        assert!(text.contains("not linked"), "{text}");
+        assert!(text.contains("use.ts:2"), "{text}");
+        assert!(text.contains("b.greet()"), "{text}");
+        let last = text.lines().last().unwrap();
+        assert!(
+            last.ends_with("use not linked") || last.ends_with("uses not linked"),
+            "{text}"
+        );
+        assert!(!text.contains("0 exact callers"), "{text}");
+    }
+
+    #[test]
+    fn a_symbol_with_no_unlinked_use_keeps_its_last_line() {
+        let (_s, root, ctx) = fixture("unlinked-none", &UNLINKED_FILES);
+        let text = answer(&root, &ctx, "lone", "in");
+        let graph = with(&root, &ctx, |w| w.graph.clone()).unwrap().unwrap();
+        let chars = sieve_query::callers::word_grep_chars(&graph, &root, "lone");
+        forget(&root, &ctx);
+        assert!(!text.contains("not linked"), "{text}");
+        let last = text.lines().last().unwrap();
+        let body = &text[..text.len() - last.len() - 1];
+        let want =
+            [body, &format!("{body}\n")].map(|b| sieve_savings::callers_line(0, 0, chars, b));
+        assert!(want.iter().any(|w| w == last), "{want:?} {last}");
+    }
+
+    #[test]
+    fn the_out_direction_gives_no_note() {
+        let (_s, root, ctx) = fixture("unlinked-out", &UNLINKED_FILES);
+        let text = answer(&root, &ctx, "greet", "out");
+        forget(&root, &ctx);
+        assert!(!text.contains("not linked"), "{text}");
+    }
+
+    #[test]
+    fn the_warm_word_grep_equals_the_cold_one() {
+        let (_s, root, ctx) = fixture("word-grep", &UNLINKED_FILES);
+        trace(&root, &ctx, "greet");
+        settle(&root, &ctx);
+        let graph = with(&root, &ctx, |w| w.graph.clone()).unwrap().unwrap();
+        let cold = sieve_query::callers::word_grep(&graph, &root, "greet");
+        assert!(cold.chars > 0 && !cold.files.is_empty());
+        assert_eq!(word_grep(&root, &ctx, &graph, "greet"), cold);
+        forget(&root, &ctx);
+        assert_eq!(word_grep(&root, &ctx, &graph, "greet"), cold);
+    }
+
     #[test]
     fn the_word_index_follows_a_patch() {
         let (_s, root, ctx) = repo("words");
@@ -2685,7 +2779,7 @@ mod tests {
         settle(&root, &ctx);
         let graph = with(&root, &ctx, |w| w.graph.clone()).unwrap().unwrap();
         let want = sieve_query::callers::word_grep_chars(&graph, &root, "alpha");
-        assert_eq!(word_chars(&root, &ctx, &graph, "alpha"), want);
+        assert_eq!(word_grep(&root, &ctx, &graph, "alpha").chars, want);
         assert!(with(&root, &ctx, |w| w
             .words
             .as_ref()
@@ -2701,7 +2795,7 @@ mod tests {
         trace(&root, &ctx, "alpha");
         let graph = with(&root, &ctx, |w| w.graph.clone()).unwrap().unwrap();
         let want = sieve_query::callers::word_grep_chars(&graph, &root, "alpha");
-        assert_eq!(word_chars(&root, &ctx, &graph, "alpha"), want);
+        assert_eq!(word_grep(&root, &ctx, &graph, "alpha").chars, want);
         assert_eq!(
             with(&root, &ctx, |w| w.words.as_ref().unwrap().chars("alpha")).unwrap(),
             Some(want)

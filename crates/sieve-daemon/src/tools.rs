@@ -18,14 +18,15 @@ use sieve_parse::{
 };
 use sieve_query::ask::{ask, ask_warm, crux_baseline_chars, format_ask, AskOptions, WarmKey};
 use sieve_query::callers::{
-    callers_hit_count, edge_walk_with, render_block, resolve_symbol_with, CallersError, Depth,
-    Direction, Hit,
+    callers_guess_count, callers_hit_count, edge_walk_with, render_block, resolve_symbol_with,
+    CallersError, Depth, Direction, Hit,
 };
 use sieve_query::grep::{
     format_grep_result, grep_graph_cached, zero_hit_note, GrepError, GrepOptions, DEFAULT_MAX_HITS,
 };
 use sieve_query::map::{build_repo_map_in, format_repo_map, MapOptions, RepoMap};
 use sieve_query::skeleton::{format_skeleton, skeleton};
+use sieve_query::unlinked::{unlinked_label, unlinked_uses, unlinked_word, with_unlinked_note};
 use sieve_query::workspace::{
     coverage_note, federate_ask, federate_callers, federate_grep, federate_map, load_children,
     FederateAskOptions,
@@ -840,10 +841,43 @@ fn trace_calls(args: &Value, root: &Path, context_dir: &Path) -> (String, bool) 
     let name = pairs
         .first()
         .map_or(query.as_str(), |(s, _)| s.name.as_str());
-    let baseline = crate::warm::word_chars(root, context_dir, &graph, name);
+    let scan = crate::warm::word_grep(root, context_dir, &graph, name);
     timer.lap("savings baseline");
-    let line = callers_line(callers_hit_count(&pairs), baseline, &body);
-    (append_line(&body, &line), false)
+    let hits = callers_hit_count(&pairs);
+    let guessed = callers_guess_count(&pairs);
+    let Some(word) = unlinked_word(&query, &pairs, direction) else {
+        let line = callers_line(hits, guessed, scan.chars, &body);
+        return (append_line(&body, &line), false);
+    };
+    let other;
+    let files = if word == name {
+        &scan.files
+    } else {
+        other = crate::warm::word_grep(root, context_dir, &graph, word);
+        &other.files
+    };
+    let unlinked = unlinked_uses(
+        &graph,
+        root,
+        word,
+        &pairs,
+        files,
+        &sieve_parse::uses::code_use_lines,
+    );
+    timer.lap("unlinked uses");
+    match unlinked {
+        None => {
+            let line = callers_line(hits, guessed, scan.chars, &body);
+            (append_line(&body, &line), false)
+        }
+        Some(unlinked) => {
+            let callers = (hits > 0).then(|| sieve_savings::callers_label(hits, guessed));
+            let line =
+                sieve_savings::answer_line(&unlinked_label(callers.as_deref(), &unlinked), 0);
+            let body = with_unlinked_note(&body, Some(&unlinked));
+            (append_line(&body, &line), false)
+        }
+    }
 }
 
 fn find_all(args: &Value, root: &Path, context_dir: &Path) -> (String, bool) {

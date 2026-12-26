@@ -24,19 +24,27 @@ mod kt_proof;
 mod kt_stdlib;
 mod kt_tree;
 pub mod lsp;
+mod pack;
 mod py_proof;
 mod py_stdlib;
 mod py_tree;
 pub mod refresh;
 pub mod rename;
 pub mod resolve;
-mod rust_items;
-mod rust_proof;
+mod rust_crates;
+mod rust_facts;
+mod rust_infer;
+pub mod rust_link;
+mod rust_methods;
+mod rust_std;
 mod rust_tree;
+mod rust_world;
 pub mod shell;
 pub mod stamp;
 pub mod timing;
 mod ts_scope;
+mod types;
+pub mod uses;
 pub use build::{
     build_graph, build_graph_cached, build_graph_cached_with, build_graph_with_raw, claims,
     fresh_entry, link_entries, link_entries_moving, read_at_link, walk_files, BuildOptions,
@@ -58,5 +66,6 @@ pub use refresh::{
     RefreshOptions, RefreshOutcome, TopicInput, TopicWriter,
 };
 pub use resolve::resolve_edges;
+pub use rust_crates::CrateSource;
 pub use rust_tree::RustPackage;
 pub use stamp::extractor_stamp;

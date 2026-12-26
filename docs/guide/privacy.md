@@ -17,6 +17,14 @@ Sieve runs on your machine. Sieve sends nothing.
 | `.sieve/config.json` in the repo | Build settings and the pane mascot. |
 | `.gitignore`, `.ignore` in the repo | Entries that `build` adds. |
 
+## What Sieve reads outside the repo
+
+For a Rust repo with a `Cargo.lock`, `sieve build` reads the source of the
+crates that the repo uses, from the folder where Cargo keeps them
+(`$CARGO_HOME/registry/src`). It writes nothing there and downloads nothing.
+The index holds only names from these crates in a cache, and no symbol of them.
+`SIEVE_NO_CRATES=1` turns this off.
+
 `init` also writes agent files. See [Claude Code](claude-code.md).
 Only `init --global` writes under your home folder.
 

@@ -9,10 +9,14 @@ use serde::Serialize;
 
 use sieve_core::workspace;
 use sieve_query::callers::{
-    callers_hit_count, edge_walk, format_callers, parse_depth, parse_direction, resolve_symbol,
-    to_callers_json, word_grep_chars, CallersJson, Depth, Direction, FileReader, Hit,
+    callers_guess_count, callers_hit_count, edge_walk, format_callers, parse_depth,
+    parse_direction, resolve_symbol, to_callers_json, word_grep, CallersJson, Depth, Direction,
+    FileReader, Hit,
 };
-use sieve_savings::{append_line, callers_line, savings_for};
+use sieve_query::unlinked::{
+    unlinked_label, unlinked_uses, unlinked_word, with_unlinked_note, Unlinked,
+};
+use sieve_savings::{append_line, callers_label, callers_line, savings_for};
 
 use crate::query;
 
@@ -64,6 +68,8 @@ struct CallersResultJson<'a> {
     result: &'a CallersJson,
     #[serde(skip_serializing_if = "Option::is_none")]
     saved: Option<SavedJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unlinked: Option<&'a Unlinked>,
 }
 
 /// True when hit lines carry a `[depth N]` tag.
@@ -98,10 +104,36 @@ pub fn run(args: &CallersArgs, dir_override: Option<&Path>) -> Result<(), String
         .map(|symbol| (*symbol, edge_walk(&graph, symbol, direction, depth)))
         .collect();
 
+    let name = symbols
+        .first()
+        .map_or(args.symbol.as_str(), |s| s.name.as_str());
+    let word = unlinked_word(&args.symbol, &matches, direction);
+    let check = |word: &str, files: &[String]| {
+        unlinked_uses(
+            &graph,
+            &root,
+            word,
+            &matches,
+            files,
+            &sieve_parse::uses::code_use_lines,
+        )
+    };
+
     if args.json {
-        print_json(&graph, &args.symbol, &matches, direction);
+        let unlinked = word.and_then(|word| check(word, &word_grep(&graph, &root, word).files));
+        print_json(&graph, &args.symbol, &matches, direction, unlinked.as_ref());
         return Ok(());
     }
+
+    let scan = word_grep(&graph, &root, name);
+    let hits = callers_hit_count(&matches);
+    let unlinked = word.and_then(|word| {
+        if word == name {
+            check(word, &scan.files)
+        } else {
+            check(word, &word_grep(&graph, &root, word).files)
+        }
+    });
 
     let mut reader = FileReader::new(&root);
     let body = format_callers(
@@ -111,12 +143,20 @@ pub fn run(args: &CallersArgs, dir_override: Option<&Path>) -> Result<(), String
         show_depth(depth),
         &mut reader,
     );
-    let name = symbols
-        .first()
-        .map_or(args.symbol.as_str(), |s| s.name.as_str());
-    let baseline = word_grep_chars(&graph, &root, name);
-    let line = callers_line(callers_hit_count(&matches), baseline, &body);
-    print!("{}", append_line(&body, &line));
+    let guessed = callers_guess_count(&matches);
+    match unlinked {
+        None => {
+            let line = callers_line(hits, guessed, scan.chars, &body);
+            print!("{}", append_line(&body, &line));
+        }
+        Some(unlinked) => {
+            let callers = (hits > 0).then(|| callers_label(hits, guessed));
+            let line =
+                sieve_savings::answer_line(&unlinked_label(callers.as_deref(), &unlinked), 0);
+            let body = with_unlinked_note(&body, Some(&unlinked));
+            print!("{}", append_line(&body, &line));
+        }
+    }
     Ok(())
 }
 
@@ -152,6 +192,7 @@ fn print_json(
     query: &str,
     matches: &[(&sieve_core::Node, Vec<Hit>)],
     direction: Direction,
+    unlinked: Option<&Unlinked>,
 ) {
     let result = to_callers_json(query, matches, direction);
     let saved_paths = sieve_query::callers::callers_saved_paths(matches);
@@ -162,6 +203,7 @@ fn print_json(
     let payload = CallersResultJson {
         result: &result,
         saved,
+        unlinked,
     };
     if let Ok(text) = serde_json::to_string_pretty(&payload) {
         println!("{text}");

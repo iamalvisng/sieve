@@ -5,6 +5,27 @@ All notable changes to this project are in this file.
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.13] - 2026-12-26
+
+This release finds the target of most Rust calls, and `sieve callers` now says what it does not know.
+
+### Added
+
+- Rust: a method call `x.f()` gets an exact link when Sieve finds the type of `x`: from a written type, a call result, a field, a pattern, a closure parameter or a chain. Calls in the arguments of common macros such as `assert_eq!` count too. Calls with an exact link: ripgrep 25.7% to 97.6% of 10,836 calls, just 11.5% to 95.7% of 12,200, fd-find 30.9% to 96.6% of 901. Repos that put many calls inside macros of their own gain less: tokei 44.4% to 55.2%, itertools 24.5% to 58.1%. [Benchmarks](docs/guide/benchmarks.md) has the full table, with the wrong links of the first blind check and their fix.
+- Rust: `sieve build` reads the source of the crates that your repo uses, from the folder where Cargo keeps them, in the version of your `Cargo.lock`. It learns which trait of another crate can take a call. It downloads nothing and writes nothing there. Set `SIEVE_NO_CRATES=1` to turn this off. See [Privacy](docs/guide/privacy.md).
+- `sieve callers` and the MCP tool `sieve_callers` list the uses of a name that the index did not link, for Rust, TypeScript, JavaScript and Python. An answer with such a use no longer says "0 exact callers". With `--json`, the key `unlinked` holds the uses.
+- `sieve callers --json` gives each hit a `confidence` of `extracted` or `inferred`.
+
+### Changed
+
+- A full build of a Rust repo takes about half the time: ripgrep 2.0 s to 1.1 s. The first build with this version takes 2 to 3 s more, once, to read the crates.
+- A refresh after one edit in a Rust repo is slower: ripgrep 0.17 s to 0.28 s.
+
+### Fixed
+
+- `sieve callers` counted a guessed link as an exact caller. A row that rests on a guess now ends with `guess`, and the last line counts exact and guessed callers apart.
+- `sieve callers` could show a caller as a guess when a proven path of the same length existed. The proven path now wins.
+
 ## [0.2.12] - 2026-12-02
 
 This release stops the MCP server on macOS from filling the system file table.

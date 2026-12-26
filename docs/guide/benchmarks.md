@@ -69,9 +69,13 @@ unverified when the oracle gives no single answer.
 
 | Repo | Version | Extracted | Wrong | Unverified | Oracle |
 |---|---|---|---|---|---|
-| Sieve | f8a181f | 5,541 | 0 | 0 | rust-analyzer 0.3.3065 |
-| ripgrep | 3fce3b5 | 1,547 | 0 | 3 (platform `cfg`) | rust-analyzer 0.3.3065 |
-| itertools | v0.15.0 | 178 | 0 | 0 | rust-analyzer 0.3.3065 |
+| Sieve | b46aa8d | 11,995 | 0 | 65 (platform `cfg`, test fixtures) | rust-analyzer 1.100.1, rustc |
+| ripgrep | 496a9db | 5,538 | 0 | 8 (platform `cfg`) | rust-analyzer 1.100.1, rustc |
+| itertools | v0.15.0 | 394 | 0 | 0 | rust-analyzer 1.100.1, rustc |
+| fd-find | 10.5.2 | 551 | 0 | 10 (platform `cfg`) | rust-analyzer 1.100.1, rustc |
+| hyperfine | 2.0.0 | 400 | 0 (see below) | 5 (platform `cfg`) | rust-analyzer 1.100.1, rustc |
+| tokei | 15.0.0 | 103 | 0 | 0 | rust-analyzer 1.100.1, rustc |
+| just | 1.58.0 | 9,798 | 3 | 41 (platform `cfg`) | rust-analyzer 1.100.1, rustc |
 | httpx | b5addb6 | 367 | 0 | 0 | scip-python 0.6.6 |
 | black | 11cff13 | 1,161 | 0 | 2 | scip-python 0.6.6 |
 | fzf | v0.74.5 | 1,434 | 0 | 72 | scip-go v0.2.7 |
@@ -87,6 +91,46 @@ unverified when the oracle gives no single answer.
 | kotlinpoet | 2.4.0 | 704 | 0 | 25 (file not compiled) | kotlinc 2.4.21 (K2) |
 | hoplite | v3.0.3 | 385 | 0 | 0 | kotlinc 2.4.21 (K2) |
 | ktorm | v4.2.1 | 238 | 0 | 0 | kotlinc 2.4.21 (K2) |
+
+The 3 wrong links in just had one cause: `cfg!(not(unix))` linked a test
+function with the name `unix`. Sieve now reads no call in a macro like `cfg!`.
+The table keeps the result from before the fix, because that was the first and
+only blind check on just. fd-find, hyperfine and tokei were then checked blind
+with the fix, with 372, 290 and 103 links. The table shows their count of today.
+All seven repos were then used to build the part that reads other crates. A blind
+check of that part on two more repos gave 1,644 exact links and 0 wrong.
+
+rust-analyzer can miss a call. When it has no answer for an exact Rust link,
+`rs-confirm.py` asks the compiler. For hyperfine, rust-analyzer has no answer
+for 51 of the 400 links, so read that row with care: the compiler confirms 46
+of them, and 5 are code for another platform.
+
+### Rust calls that Sieve finds and misses
+
+Wrong links are one half. The other half is the calls with no link. This table
+counts each call in the code that leads to one function of the repo.
+
+| Repo | Calls | Exact, 0.2.12 | Exact now | Right guess | Wrong guess | No link, 0.2.12 | No link now |
+|---|---|---|---|---|---|---|---|
+| just 1.58.0 | 12,200 | 11.5% | 95.7% | 63 | 29 | 10,510 | 430 |
+| ripgrep 496a9db | 10,836 | 25.7% | 97.6% | 67 | 9 | 7,281 | 188 |
+| Sieve b46aa8d | 15,789 | 75.3% | 99.3% | 39 | 0 | 2,578 | 79 |
+| fd-find 10.5.2 | 901 | 30.9% | 96.6% | 3 | 0 | 565 | 28 |
+| hyperfine 2.0.0 | 872 | 31.9% | 76.9% | 25 | 0 | 565 | 176 |
+| tokei 15.0.0 | 241 | 44.4% | 55.2% | 20 | 32 | 130 | 56 |
+| itertools v0.15.0 | 927 | 24.5% | 58.1% | 81 | 13 | 598 | 294 |
+
+The numbers need the crate sources that Cargo keeps on the machine, because a
+trait from another crate can take a call. Without them, or with
+`SIEVE_NO_CRATES=1`, the exact share is 89.1% on ripgrep and 49.8% on fd-find.
+No link is wrong in either case.
+
+hyperfine, tokei and itertools hold more calls inside macros of their own,
+where Sieve finds no link. The 32 wrong guesses on tokei name the right trait
+method, but point at its declaration and not at its body. Code outside tests is
+harder: 81.5% of those calls are exact on just, and 94.1% on ripgrep.
+
+### Links from the same-file name rule
 
 Before the fix, the same-file name rule gave wrong Extracted links:
 
@@ -106,8 +150,9 @@ Before the fix, the same-file name rule gave wrong Extracted links:
 | kotlinpoet 2.4.0 | 6 | 135 |
 | hoplite v3.0.3 | 5 | 48 |
 
-The oracle scripts are in `scripts/oracle/`. `rs-calls.py` and
-`rs-compare.py` check Rust. `py-calls.py` and `py-compare.py` check Python. `go-calls.py` and `go-compare.py` check Go. `JvCalls.java` and `jv-compare.py` check Java. `CsCalls` and `cs-compare.py` check C#. `KtCalls.kt`, `kt-calls.sh` and `kt-compare.py` check Kotlin.
+The oracle scripts are in `scripts/oracle/`. `rs-calls.py`,
+`rs-compare.py` and `rs-confirm.py` check Rust, and `coverage.py` counts the calls with no link.
+`rs-fuzz.py` compares the links with what random programs run. `py-calls.py` and `py-compare.py` check Python. `go-calls.py` and `go-compare.py` check Go. `JvCalls.java` and `jv-compare.py` check Java. `CsCalls` and `cs-compare.py` check C#. `KtCalls.kt`, `kt-calls.sh` and `kt-compare.py` check Kotlin.
 `ts-calls.mjs` and `compare.mjs` check TypeScript.
 
 ## Refresh after an edit

@@ -54,6 +54,20 @@ fn strip_savings_header(golden: &str) -> &str {
     }
 }
 
+fn strip_unlinked_note(text: &str) -> &str {
+    match text.rfind("\n\n") {
+        Some(i)
+            if text[i + 2..]
+                .lines()
+                .next()
+                .is_some_and(|l| l.contains(" not linked \u{2014} ")) =>
+        {
+            &text[..i]
+        }
+        _ => text,
+    }
+}
+
 fn load_query_lines(fixture: &str, prefix: &str) -> Vec<(String, String)> {
     let path = fixtures_root()
         .join("../inputs/queries")
@@ -390,6 +404,11 @@ fn test_p1_19_to_23_p3_20_to_25_callers_matches_golden() {
                     };
 
                     let want = strip_savings_header(stdout_golden.trim_end_matches('\n'));
+                    let want = if parsed.json {
+                        want
+                    } else {
+                        strip_unlinked_note(want.trim_end_matches('\n'))
+                    };
                     let got = got.trim_end_matches('\n');
                     let want = want.trim_end_matches('\n');
                     if got != want {

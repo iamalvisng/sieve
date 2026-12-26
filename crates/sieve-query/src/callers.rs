@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 use serde::Serialize;
-use sieve_core::{Graph, Kind, Node, Relation};
+use sieve_core::{Confidence, Edge, Graph, Kind, Node, Relation};
 use thiserror::Error;
 
 use crate::ask::structural::{candidate_id, resolve_symbol_with as resolve_symbol_matches_with};
@@ -261,6 +261,14 @@ pub struct Hit<'a> {
     pub node: Option<&'a Node>,
     /// The id of the hit this one was reached through. `None` at depth 1.
     pub parent: Option<String>,
+    /// True when every link on the path to this hit is proven. False when
+    /// the hit rests on a guessed link.
+    pub exact: bool,
+}
+
+/// True when `edge` is a proven link, not a guess.
+fn is_exact(edge: &Edge) -> bool {
+    edge.confidence != Confidence::Inferred
 }
 
 /// Depth-1: a plain scan over `graph.edges` in file order, keeping every
@@ -298,6 +306,7 @@ fn depth1_scan<'a>(
             depth: 1,
             node: find(other.as_str()),
             parent: None,
+            exact: is_exact(edge),
         });
     }
     hits
@@ -314,7 +323,7 @@ fn bfs<'a>(
     max_depth: usize,
 ) -> Vec<Hit<'a>> {
     let by_id: HashMap<&str, &Node> = graph.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
-    let mut adj: HashMap<&str, Vec<(&str, Relation)>> = HashMap::new();
+    let mut adj: HashMap<&str, Vec<(&str, Relation, bool)>> = HashMap::new();
     for edge in &graph.edges {
         if !WALK_RELATIONS.contains(&edge.relation) {
             continue;
@@ -323,7 +332,9 @@ fn bfs<'a>(
             Direction::In => (edge.target.as_str(), edge.source.as_str()),
             Direction::Out => (edge.source.as_str(), edge.target.as_str()),
         };
-        adj.entry(key).or_default().push((other, edge.relation));
+        adj.entry(key)
+            .or_default()
+            .push((other, edge.relation, is_exact(edge)));
     }
 
     let mut visited: HashSet<&str> = HashSet::new();
@@ -335,24 +346,47 @@ fn bfs<'a>(
     }
 
     let mut hits: Vec<Hit<'a>> = Vec::new();
+    // The hits of the current depth, so that a proven path can replace a
+    // guessed one of the same length.
+    let mut added: HashMap<&str, usize> = HashMap::new();
+    // The frontier's ids that a guessed link reached. A seed is never one.
+    let mut guessed: HashSet<&str> = HashSet::new();
     let mut depth = 1usize;
     while !frontier.is_empty() && depth <= max_depth {
         let mut next = Vec::new();
+        added.clear();
         for current in &frontier {
-            for (other, relation) in adj.get(*current).into_iter().flatten() {
+            let parent_exact = !guessed.contains(current);
+            for (other, relation, exact) in adj.get(*current).into_iter().flatten() {
+                let exact = parent_exact && *exact;
                 if !visited.insert(other) {
+                    let at = added.get(other).filter(|_| exact);
+                    if let Some(hit) = at.map(|&at| &mut hits[at]).filter(|hit| !hit.exact) {
+                        hit.relation = *relation;
+                        hit.parent = Some(current.to_string());
+                        hit.exact = true;
+                    }
                     continue;
                 }
+                added.insert(other, hits.len());
                 hits.push(Hit {
                     id: other.to_string(),
                     relation: *relation,
                     depth: depth as u32,
                     node: by_id.get(*other).copied(),
                     parent: Some(current.to_string()),
+                    exact,
                 });
                 next.push(*other);
             }
         }
+        guessed.clear();
+        guessed.extend(
+            added
+                .iter()
+                .filter(|(_, &at)| !hits[at].exact)
+                .map(|(&id, _)| id),
+        );
         frontier = next;
         depth += 1;
     }
@@ -401,7 +435,7 @@ pub fn edge_walk_with<'a>(
 }
 
 /// Parses a node's `L<start>-L<end>` span into a pair of line numbers.
-fn parse_span(span: &str) -> Option<(u32, u32)> {
+pub(crate) fn parse_span(span: &str) -> Option<(u32, u32)> {
     let rest = span.strip_prefix('L')?;
     let (start, rest) = rest.split_once("-L")?;
     Some((start.parse().ok()?, rest.parse().ok()?))
@@ -467,7 +501,7 @@ pub fn quote_for(reader: &mut FileReader, symbol_name: &str, hit: &Hit) -> Optio
 
 /// `\b<name>\b` with ASCII word boundaries (`wordRe`): JavaScript `\b` has no
 /// `u` flag there, so `café(2)` has no boundary after the `é` and never quotes.
-fn word_re(symbol_name: &str) -> Option<Regex> {
+pub(crate) fn word_re(symbol_name: &str) -> Option<Regex> {
     Regex::new(&format!(r"(?-u:\b){}(?-u:\b)", escape_regex(symbol_name))).ok()
 }
 
@@ -559,10 +593,14 @@ fn hit_row(hit: &Hit) -> String {
         Some(node) => header_of(node),
         None => format!("{}  import", hit.id),
     };
-    match hit.relation {
+    let mut row = match hit.relation {
         Relation::Calls => row,
         other => format!("{row}  \u{b7} {}", other.as_str()),
+    };
+    if !hit.exact {
+        row.push_str(" \u{b7} guess");
     }
+    row
 }
 
 /// Renders one matched symbol and its hits as a tree by hop, with `\u{251c}\u{2500}`,
@@ -655,14 +693,33 @@ pub fn callers_hit_count(matches: &[(&Node, Vec<Hit>)]) -> usize {
     matches.iter().map(|(_, hits)| hits.len()).sum()
 }
 
+/// The count of hits over every matched symbol that rest on a guessed link.
+pub fn callers_guess_count(matches: &[(&Node, Vec<Hit>)]) -> usize {
+    matches
+        .iter()
+        .flat_map(|(_, hits)| hits)
+        .filter(|hit| !hit.exact)
+        .count()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WordGrep {
+    pub chars: u64,
+    pub files: Vec<String>,
+}
+
 /// The size, in chars, of the output of `grep -rnw <name>` over the indexed
 /// files under `root`: one `path:line:text` row per whole-word match. This is
 /// the baseline the `callers` answer line measures against. A hit's text is
 /// capped at 160 code units, so the baseline errs low. A word with a line
 /// break gives 0: `grep` splits on `\n`, so such a word never matches a line.
 pub fn word_grep_chars(graph: &Graph, root: &Path, name: &str) -> u64 {
+    word_grep(graph, root, name).chars
+}
+
+pub fn word_grep(graph: &Graph, root: &Path, name: &str) -> WordGrep {
     if name.contains(['\n', '\r']) {
-        return 0;
+        return WordGrep::default();
     }
     let opts = GrepOptions {
         ignore_case: false,
@@ -672,7 +729,7 @@ pub fn word_grep_chars(graph: &Graph, root: &Path, name: &str) -> u64 {
     };
     let pattern = format!(r"\b{}\b", escape_regex(name));
     let Ok(regex) = compile_pattern(&pattern, &opts) else {
-        return 0;
+        return WordGrep::default();
     };
     let paths: Vec<&str> = graph
         .nodes
@@ -681,10 +738,26 @@ pub fn word_grep_chars(graph: &Graph, root: &Path, name: &str) -> u64 {
         .map(|n| n.path.as_str())
         .collect();
     if paths.is_empty() {
-        return 0;
+        return WordGrep::default();
     }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    word_grep_chars_in(&regex, root, &paths, threads, opts.max_hits as u64)
+    word_grep_in(&regex, root, &paths, threads, opts.max_hits as u64)
+}
+
+pub fn word_grep_indexed(
+    index: Option<&WordIndex>,
+    graph: &Graph,
+    root: &Path,
+    name: &str,
+) -> WordGrep {
+    if let Some(index) = index {
+        if let Some(chars) = index.chars(name) {
+            if let Some(files) = index.files_with(name) {
+                return WordGrep { chars, files };
+            }
+        }
+    }
+    word_grep(graph, root, name)
 }
 
 /// The most hits the baseline counts before the cap applies. A name past it
@@ -714,7 +787,7 @@ pub struct WordIndex {
 }
 
 /// True for a name that the `\b` regex reads as one token of word chars.
-fn is_pure_word(name: &str) -> bool {
+pub(crate) fn is_pure_word(name: &str) -> bool {
     !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
@@ -788,6 +861,20 @@ impl WordIndex {
             }
         }
         (hits <= WORD_CAP).then_some(chars)
+    }
+
+    pub fn files_with(&self, name: &str) -> Option<Vec<String>> {
+        if !self.vocab.contains(name) {
+            return None;
+        }
+        let mut paths: Vec<String> = self
+            .files
+            .iter()
+            .filter(|(_, file)| file.words.contains_key(name))
+            .map(|(path, _)| path.clone())
+            .collect();
+        paths.sort_unstable();
+        Some(paths)
     }
 
     /// A rough size in bytes, for the memory gate.
@@ -886,13 +973,13 @@ fn file_rows(
 /// Sums the row sizes of `paths` on `threads` scoped threads. Threads count
 /// each file; one ordered pass then applies the `max_hits` cap, so the
 /// result equals the sequential `grep` for any thread count.
-fn word_grep_chars_in(
+fn word_grep_in(
     regex: &regress::Regex,
     root: &Path,
     paths: &[&str],
     threads: usize,
     max_hits: u64,
-) -> u64 {
+) -> WordGrep {
     let size = paths.len().div_ceil(threads.max(1));
     let per_file: Vec<(u64, u64)> = std::thread::scope(|scope| {
         let handles: Vec<_> = paths
@@ -912,8 +999,15 @@ fn word_grep_chars_in(
             .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
             .collect()
     });
-    let (mut hits, mut chars) = (0u64, 0u64);
+    let (mut hits, mut chars, mut capped) = (0u64, 0u64, false);
+    let mut files = Vec::new();
     for (path, (file_hits, file_chars)) in paths.iter().zip(per_file) {
+        if file_hits > 0 {
+            files.push((*path).to_string());
+        }
+        if capped {
+            continue;
+        }
         if hits + file_hits <= max_hits {
             hits += file_hits;
             chars += file_chars;
@@ -921,9 +1015,22 @@ fn word_grep_chars_in(
         }
         // This file crosses the cap: count only its first rows.
         chars += file_rows(regex, root, path, &mut Vec::new(), max_hits - hits).1;
-        break;
+        capped = true;
     }
-    chars
+    files.sort_unstable();
+    files.dedup();
+    WordGrep { chars, files }
+}
+
+#[cfg(test)]
+fn word_grep_chars_in(
+    regex: &regress::Regex,
+    root: &Path,
+    paths: &[&str],
+    threads: usize,
+    max_hits: u64,
+) -> u64 {
+    word_grep_in(regex, root, paths, threads, max_hits).chars
 }
 
 /// The count and UTF-16 size of the `path:line:text\n` rows of one file's
@@ -1001,7 +1108,7 @@ pub struct CallersSymbolJson {
 }
 
 /// One hit's `--json` shape: resolved fields are present only when the
-/// hit's node resolved.
+/// hit's node resolved. `confidence` is `extracted` or `inferred`.
 #[derive(Debug, Clone, Serialize)]
 pub struct CallersHitJson {
     pub id: String,
@@ -1015,6 +1122,7 @@ pub struct CallersHitJson {
     pub path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub span: Option<String>,
+    pub confidence: Confidence,
 }
 
 /// One matched symbol's `--json` shape: `note` appears only when `hits` is
@@ -1064,6 +1172,11 @@ pub fn to_callers_json(
                         kind: h.node.map(|n| n.kind),
                         path: h.node.map(|n| n.path.clone()),
                         span: h.node.map(|n| n.span.clone()),
+                        confidence: if h.exact {
+                            Confidence::Extracted
+                        } else {
+                            Confidence::Inferred
+                        },
                     })
                     .collect(),
                 note: if hits.is_empty() {
@@ -1213,6 +1326,82 @@ mod tests {
             );
         }
         assert!(word_grep_chars(&g, &dir, "run") > 0);
+    }
+
+    fn file_paths(g: &Graph) -> Vec<&str> {
+        g.nodes
+            .iter()
+            .filter(|n| n.kind == Kind::File)
+            .map(|n| n.path.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn word_grep_gives_the_chars_and_the_sorted_files_with_rows() {
+        let dir = crate::test_support::TempDir::new("word-grep-files");
+        let g = word_fixture(&dir);
+        for word in ["run", "runner", "absent", "x"] {
+            let got = word_grep(&g, &dir, word);
+            assert_eq!(got.chars, word_grep_chars(&g, &dir, word), "word {word}");
+            let mut want: Vec<String> = file_paths(&g)
+                .into_iter()
+                .filter(|p| {
+                    let one = graph(vec![node(p, p, Kind::File, p, "L1-L1")], Vec::new());
+                    word_grep_chars(&one, &dir, word) > 0
+                })
+                .map(str::to_string)
+                .collect();
+            want.sort();
+            assert_eq!(got.files, want, "word {word}");
+        }
+        let run = word_grep(&g, &dir, "run");
+        assert!(run.files.contains(&"crlf.ts".to_string()));
+        assert!(!run.files.contains(&"none.ts".to_string()));
+        assert!(!run.files.contains(&"empty.ts".to_string()));
+        assert_eq!(word_grep(&g, &dir, "a\nb"), WordGrep::default());
+    }
+
+    #[test]
+    fn the_hit_cap_limits_the_chars_and_never_the_file_list() {
+        let dir = crate::test_support::TempDir::new("word-grep-cap-files");
+        let g = word_fixture(&dir);
+        let opts = GrepOptions {
+            ignore_case: false,
+            fixed: false,
+            in_prefix: None,
+            max_hits: 1,
+        };
+        let regex = compile_pattern(r"\brun\b", &opts).expect("regex");
+        let paths = file_paths(&g);
+        let full = word_grep_in(&regex, &dir, &paths, 2, u64::MAX);
+        let capped = word_grep_in(&regex, &dir, &paths, 2, 1);
+        assert!(capped.chars < full.chars);
+        assert_eq!(capped.files, full.files);
+    }
+
+    #[test]
+    fn files_with_agrees_with_the_disk_scan_and_the_indexed_scan() {
+        let dir = crate::test_support::TempDir::new("word-files-with");
+        let mut g = word_fixture(&dir);
+        for (i, name) in ["run", "runner", "caf\u{e9}"].iter().enumerate() {
+            let mut n = node(&format!("s{i}"), name, Kind::Function, "a.ts", "L1-L1");
+            n.name = (*name).to_string();
+            g.nodes.push(n);
+        }
+        let index = WordIndex::build(&g, &dir);
+        for word in ["run", "runner"] {
+            let disk = word_grep(&g, &dir, word);
+            assert_eq!(index.files_with(word), Some(disk.files.clone()), "{word}");
+            assert_eq!(word_grep_indexed(Some(&index), &g, &dir, word), disk);
+        }
+        assert_eq!(index.files_with("absent"), None);
+        assert_eq!(index.files_with("caf\u{e9}"), None);
+        let outside = word_grep(&g, &dir, "absent");
+        assert_eq!(word_grep_indexed(Some(&index), &g, &dir, "absent"), outside);
+        assert_eq!(
+            word_grep_indexed(None, &g, &dir, "run"),
+            word_grep(&g, &dir, "run")
+        );
     }
 
     #[test]
@@ -1641,5 +1830,142 @@ mod tests {
             "a  fn  a.ts:1-2\n1 caller \u{b7} 2 within 2 hops\n\
              \u{2514}\u{2500} b  fn  b.ts:1-2\n   \u{2514}\u{2500} c  fn  c.ts:1-2"
         );
+    }
+
+    fn guess(source: &str, target: &str, relation: Relation) -> Edge {
+        Edge {
+            confidence: Confidence::Inferred,
+            ..edge(source, target, relation)
+        }
+    }
+
+    /// The functions `a` to `d`, joined by `edges`.
+    fn four(edges: Vec<Edge>) -> Graph {
+        let nodes = ["a", "b", "c", "d"]
+            .iter()
+            .map(|n| node(n, n, Kind::Function, "x.ts", "L1-L2"))
+            .collect();
+        graph(nodes, edges)
+    }
+
+    /// Each hit of a walk from node `from`, as `(id, exact)`.
+    fn marks(g: &Graph, from: usize, direction: Direction, depth: usize) -> Vec<(String, bool)> {
+        edge_walk(g, &g.nodes[from], direction, Depth(Some(depth)))
+            .into_iter()
+            .map(|h| (h.id, h.exact))
+            .collect()
+    }
+
+    fn mark(id: &str, exact: bool) -> (String, bool) {
+        (id.to_string(), exact)
+    }
+
+    #[test]
+    fn a_direct_hit_carries_the_confidence_of_its_link() {
+        let g = four(vec![
+            edge("b", "a", Relation::Calls),
+            guess("c", "a", Relation::Calls),
+        ]);
+        for depth in [1, 2] {
+            assert_eq!(
+                marks(&g, 0, Direction::In, depth),
+                [mark("b", true), mark("c", false)]
+            );
+        }
+        assert_eq!(marks(&g, 2, Direction::Out, 1), [mark("a", false)]);
+    }
+
+    #[test]
+    fn a_proven_import_does_not_prove_a_guessed_call() {
+        let g = four(vec![
+            guess("b", "a", Relation::Calls),
+            edge("b", "a", Relation::Imports),
+        ]);
+        assert_eq!(
+            marks(&g, 0, Direction::In, 1),
+            [mark("b", false), mark("b", true)]
+        );
+        // The walk shows one row for the pair: the proven import.
+        let hits = edge_walk(&g, &g.nodes[0], Direction::In, Depth(Some(2)));
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].relation, hits[0].exact), (Relation::Imports, true));
+    }
+
+    #[test]
+    fn a_deeper_hit_is_exact_only_when_its_whole_path_is() {
+        // `c` reaches `a` through the guess `b -> a`. `d` has a proven path.
+        let g = four(vec![
+            guess("b", "a", Relation::Calls),
+            edge("c", "b", Relation::Calls),
+            edge("d", "c", Relation::Calls),
+        ]);
+        assert_eq!(
+            marks(&g, 0, Direction::In, 3),
+            [mark("b", false), mark("c", false), mark("d", false)]
+        );
+        // A guessed parent keeps a proven link of its child a guess.
+        let g = four(vec![
+            edge("b", "a", Relation::Calls),
+            guess("c", "a", Relation::Calls),
+            guess("d", "b", Relation::Calls),
+            edge("d", "c", Relation::Calls),
+        ]);
+        assert_eq!(
+            marks(&g, 0, Direction::In, 2),
+            [mark("b", true), mark("c", false), mark("d", false)]
+        );
+    }
+
+    #[test]
+    fn a_proven_path_wins_over_a_guessed_path_of_the_same_length() {
+        // `t` is called by `g` through a guess and by `e` through a proven
+        // link. `top` calls both, and `main` calls `top`.
+        let nodes = ["t", "g", "e", "top", "main"]
+            .iter()
+            .map(|n| node(n, n, Kind::Function, "x.ts", "L1-L2"))
+            .collect();
+        let g = graph(
+            nodes,
+            vec![
+                guess("g", "t", Relation::Calls),
+                edge("e", "t", Relation::Calls),
+                edge("top", "g", Relation::Calls),
+                edge("top", "e", Relation::Calls),
+                edge("main", "top", Relation::Calls),
+            ],
+        );
+        assert_eq!(
+            marks(&g, 0, Direction::In, 3),
+            [
+                mark("g", false),
+                mark("e", true),
+                mark("top", true),
+                mark("main", true)
+            ]
+        );
+        let hits = edge_walk(&g, &g.nodes[0], Direction::In, Depth(Some(3)));
+        assert_eq!(hits[2].parent.as_deref(), Some("e"));
+    }
+
+    #[test]
+    fn a_guessed_row_ends_with_guess_and_json_names_the_confidence() {
+        let g = four(vec![
+            edge("b", "a", Relation::Calls),
+            guess("c", "a", Relation::Imports),
+        ]);
+        let matches = vec![(
+            &g.nodes[0],
+            edge_walk(&g, &g.nodes[0], Direction::In, Depth(Some(1))),
+        )];
+        let text = render_block(&g.nodes[0], &matches[0].1, Direction::In, 1, None);
+        let rows: Vec<&str> = text.lines().skip(2).collect();
+        assert!(!rows[0].contains("guess"), "{text}");
+        assert!(rows[1].ends_with("  \u{b7} imports \u{b7} guess"), "{text}");
+        assert_eq!(callers_guess_count(&matches), 1);
+        let json = to_callers_json("a", &matches, Direction::In);
+        let value = serde_json::to_value(&json).expect("serializes");
+        let hits = &value["matches"][0]["hits"];
+        assert_eq!(hits[0]["confidence"], "extracted");
+        assert_eq!(hits[1]["confidence"], "inferred");
     }
 }

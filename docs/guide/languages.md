@@ -62,17 +62,18 @@ Sieve marks a Rust, Python, Go, Java, C# or Kotlin call Extracted only when it p
 
 The scope of each language:
 
-- Rust: a free function in the same file or the same crate (through the module tree and `use`), a function in another workspace crate, and `Type::f()` and `Self::f()` calls. A `self.f()` call is exact when the caller sits in a module-level inherent impl and that impl holds one matching `fn f`.
+- Rust: a free function in the same file or the same crate (through the module tree and `use`), a function in another workspace crate, and `Type::f()` and `Self::f()` calls. A method call `x.f()` is exact when Sieve finds the type of `x`: from a written type, a call result, a field, a pattern, a closure parameter or a chain. Calls in the arguments of common macros such as `assert_eq!` count too. A `use` of another crate can bring a trait that takes the call. To know, Sieve reads the crate source that Cargo keeps on your machine, in the version of your `Cargo.lock`. With no lock file or no source, such a call is a guess. In a folder with no `Cargo.toml`, only a plain call and `self.f()` can be exact.
 - Python: a name with one binding in the same file, and an import chain to one definition in another file (`import`, `from ... import`, relative imports and `__init__.py` re-exports).
 - Go: a call whose scope has one binding in the same file, `pkg.F()` calls through imports and `go.mod`, and receiver types written in the code.
 - Java: bare calls, `this` and `super` calls, static calls through imports, typed receivers and `new`.
 - C#: bare and `this.` calls, calls on a local, a parameter or a primary constructor parameter, `new T()`, `base.M()`, `Type.M()`, field receivers, and a type reached through a `global using`.
 - Kotlin: bare, `this.` and constructor calls across files, and calls on a typed value (`x.f()`), on an object or a companion (`Type.f()`) and `super.f()`.
 
-For Rust, these calls stay Inferred or get no edge: a method call `x.f()`,
-a `self.f()` call outside the case above, a trait method, `<T as Trait>::f()`, a call to a trait-impl
-function through a type, a call through a type alias, a call inside a macro
-argument, a macro call, and code made by `include!` or a procedural macro.
+For Rust, these calls stay Inferred or get no edge: a method call on a type
+from another crate or on a type that Sieve cannot find, a call through a type
+parameter or `dyn Trait`, `<T as Trait>::f()` and `Trait::f(x)`, a call that a
+trait from a crate that Sieve cannot read could take,
+a macro call, and code made by `include!` or a procedural macro.
 A name with a `cfg` attribute on two definitions stays Inferred.
 
 For Python, these calls stay Inferred or get no edge: a method call `x.f()`

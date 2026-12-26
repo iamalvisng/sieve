@@ -128,8 +128,35 @@ function addRow(c, node, sf, arg) {
   }
 }
 
+// --all: every call and `new` whose resolved declaration is a function, method or
+// class in the repo (member calls and same-file calls included). A call to an
+// interface or type signature is marked ambiguous: it has no single target.
+const ALL = process.argv.includes("--all");
+function allRow(node, sf) {
+  const c = node.expression;
+  const access = ts.isPropertyAccessExpression(c);
+  let sym = checker.getSymbolAtLocation(access ? c.name : c);
+  if (sym && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
+  const d = sym?.valueDeclaration ?? sym?.declarations?.[0];
+  if (!d) return;
+  const dsf = d.getSourceFile();
+  if (dsf.isDeclarationFile || !inRepo(dsf.fileName)) return;
+  const isFn = (x) => !!x && (ts.isFunctionLike(x) || ts.isClassLike(x));
+  const fn = isFn(d) || ((ts.isVariableDeclaration(d) || ts.isPropertyDeclaration(d) || ts.isPropertyAssignment(d)) && isFn(d.initializer));
+  const abs = ts.isMethodSignature(d) || ts.isPropertySignature(d);
+  if ((!fn && !abs) || ts.isFunctionTypeNode(d) || !d.name?.text) return;
+  const line = (f, p) => f.getLineAndCharacterOfPosition(p).line + 1;
+  const shape = ts.isNewExpression(node) ? "new" : access ? (c.expression.kind === ts.SyntaxKind.ThisKeyword ? "this_member" : "member")
+    : ts.isIdentifier(c) ? (dsf === sf ? "bare_same_file" : "bare_imported") : "other";
+  // Script files share one global scope: a name declared in 2+ files has no single target.
+  const multi = new Set((sym.declarations ?? []).map((x) => x.getSourceFile().fileName)).size > 1;
+  rows.push({ src: rel(sf.fileName), line: line(sf, node.getStart()), shape, dst: rel(dsf.fileName), name: d.name.text,
+    dst_line: line(dsf, d.getStart()), dst_start: line(dsf, d.getStart()), dst_end: Math.max(...sym.declarations.filter((x) => x.getSourceFile() === dsf).map((x) => line(dsf, x.end))), ...(abs ? { abs: true } : {}), ...(abs || multi ? { ambiguous: true } : {}) });
+}
+
 function visit(node, sf) {
-  if (ts.isCallExpression(node)) {
+  if (ALL && (ts.isCallExpression(node) || ts.isNewExpression(node))) allRow(node, sf);
+  else if (ts.isCallExpression(node)) {
     addRow(node.expression, node, sf, false);
     // A function passed as a value: an identifier or a ns.name path in an argument position.
     for (const a of node.arguments) {

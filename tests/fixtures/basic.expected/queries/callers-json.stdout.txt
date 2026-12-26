@@ -17,7 +17,8 @@
           "name": "quadruple",
           "kind": "function",
           "path": "src/util.ts",
-          "span": "L5-L7"
+          "span": "L5-L7",
+          "confidence": "extracted"
         }
       ]
     }

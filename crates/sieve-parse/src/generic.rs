@@ -190,9 +190,14 @@ impl GenericExtractor {
         let Some(entry) = slot.as_mut() else {
             return (Vec::new(), Vec::new());
         };
-        let Some(tree) = entry.parser.parse(source, None) else {
+        let Some(mut tree) = entry.parser.parse(source, None) else {
             return (Vec::new(), Vec::new());
         };
+        if lang_name == "rust" && tree.root_node().has_error() {
+            if let Some(text) = without_raw(source) {
+                tree = entry.parser.parse(&text, None).unwrap_or(tree);
+            }
+        }
 
         let mut sink = DefSink::new(path, source, lang_name == "c_sharp");
         let mut raw_edges = Vec::new();
@@ -220,17 +225,46 @@ impl GenericExtractor {
             extract_includes(tree.root_node(), path, source, &mut raw_edges);
         } else if lang_name == "rust" {
             extract_rust_uses(tree.root_node(), path, source, &mut raw_edges);
-            crate::rust_items::push_file_record(
+            let (decls, bodies) = crate::rust_facts::extract_facts(
                 tree.root_node(),
                 path,
                 source,
                 &sink.defs,
-                &mut raw_edges,
+                &mut entry.parser,
             );
+            raw_edges.push(crate::rust_link::record_edge(
+                path,
+                crate::extract::RustRec::Types {
+                    decls: crate::pack::to_text(&decls),
+                    bodies: crate::pack::to_text(&bodies),
+                },
+            ));
         }
 
         (sink.nodes, raw_edges)
     }
+}
+
+/// The text with another name for each variable `raw` after a `&`, or `None`
+/// when there is none. The grammar reads `&raw` as the start of
+/// `&raw const x`, and then loses the function. The bytes keep their places.
+fn without_raw(source: &str) -> Option<String> {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(i) = rest.find("&raw ") {
+        let (head, tail) = rest.split_at(i + 5);
+        out.push_str(head);
+        if !tail.starts_with("const ") && !tail.starts_with("mut ") {
+            out.truncate(out.len() - 5);
+            out.push_str("&r_w ");
+        }
+        rest = tail;
+    }
+    if out.is_empty() {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
 }
 
 /// Turns each C# call site into a `calls` raw edge. A bare call without a
@@ -446,7 +480,10 @@ fn tags_extract(
                     if cap_by_name.contains_key("reference.call")
                         || cap_by_name.contains_key("reference.send")
                     {
-                        calls.push((text.to_string(), name_node.start_byte()));
+                        // A Rust method call needs the type of its receiver.
+                        if name_node.kind() != "field_identifier" || lang_name != "rust" {
+                            calls.push((text.to_string(), name_node.start_byte()));
+                        }
                     }
                     if cap_by_name.contains_key("reference.class")
                         || cap_by_name.contains_key("reference.interface")
@@ -460,34 +497,23 @@ fn tags_extract(
         }
     }
 
-    // A call in a macro argument needs the same proof as a call outside one.
-    let mut macro_calls: Vec<(String, usize)> = Vec::new();
-    if lang_name == "rust" {
-        crate::rust_proof::macro_arg_calls(root, source, &mut macro_calls);
-        crate::rust_proof::fn_value_args(root, source, &mut macro_calls);
-    }
-    let macro_at: HashSet<usize> = macro_calls.iter().map(|(_, at)| *at).collect();
-    calls.extend(macro_calls);
+    // The byte where each line starts.
+    let breaks = source.bytes().enumerate().filter(|(_, b)| *b == b'\n');
+    let lines: Vec<usize> = match lang_name {
+        "rust" => std::iter::once(0)
+            .chain(breaks.map(|(i, _)| i + 1))
+            .collect(),
+        _ => Vec::new(),
+    };
     for (name, at) in calls {
         if def_name_at.contains(&at) {
             continue;
         }
         let source_id = sink.enclosing(at).unwrap_or_else(|| path.to_string());
-        let rust = if lang_name == "rust" {
-            crate::rust_proof::call_rec(root, source, at, &name, &sink.defs)
-        } else {
-            None
-        };
-        if macro_at.contains(&at) && rust.is_none() {
-            continue;
-        }
-        // An unproven `self.f()` makes no edge.
-        if lang_name == "rust"
-            && rust.is_none()
-            && crate::rust_proof::is_method_name(root, at, name.len())
-        {
-            continue;
-        }
+        let rust = (lang_name == "rust").then(|| {
+            let line = lines.partition_point(|start| *start <= at) as u32;
+            crate::extract::RustRec::Call { line }
+        });
         raw_edges.push(RawEdge {
             source: source_id,
             relation: Relation::Calls,

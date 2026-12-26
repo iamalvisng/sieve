@@ -57,6 +57,7 @@ Build options that you set persist for later builds and for automatic refreshes:
 | `SIEVE_REFRESH=hash` | Forces a hash check in the refresh. |
 | `SIEVE_NO_GITIGNORE` | Stops `build` from editing `.gitignore`. |
 | `SIEVE_NO_IGNORE` | Stops `build` from writing `.ignore`. |
+| `SIEVE_NO_CRATES` | Stops `build` from reading the crate sources that Cargo keeps. A Rust repo then gets fewer exact links. |
 | `SIEVE_NO_STATUSLINE` | Stops `init` from writing the status line. |
 
 ## `.gitignore` and `.ignore`

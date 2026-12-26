@@ -8,7 +8,7 @@ use std::path::Path;
 use tree_sitter::{Language, Node as TsNode, Parser};
 
 /// The tree-sitter language of a depth-tier grammar name.
-fn depth_language(grammar: &str) -> Option<Language> {
+pub(crate) fn depth_language(grammar: &str) -> Option<Language> {
     Some(match grammar {
         "typescript" => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         "tsx" => tree_sitter_typescript::LANGUAGE_TSX.into(),

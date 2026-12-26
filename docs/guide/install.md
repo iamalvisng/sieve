@@ -46,7 +46,7 @@ cargo install --locked --git https://github.com/iamalvisng/sieve sieve-cli
 sieve --version
 ```
 
-Release 0.2.12 prints `0.2.12`.
+Release 0.2.13 prints `0.2.13`.
 
 ## Check a downloaded archive
 

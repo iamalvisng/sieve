@@ -883,22 +883,11 @@ pub enum PyBind {
 /// What the Rust pass records on a raw edge.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RustRec {
-    /// A bare call proven to reach the free `fn` node `target` of its file.
-    SameFile { target: String },
-    /// A call whose target the module tree must find: the inline `mod`
-    /// chain of the call site and the path segments of the callee.
-    Call {
-        mods: Vec<String>,
-        path: Vec<String>,
-        /// True when the type part of the path has generic arguments.
-        #[serde(default, skip_serializing_if = "is_false")]
-        generic: bool,
-    },
-    /// All module-level items of one file. It rides on an `imports` raw
-    /// edge that the resolver never turns into a graph edge.
-    File {
-        items: Vec<crate::rust_items::RItem>,
-    },
+    /// The line of a call. The type engine finds its target.
+    Call { line: u32 },
+    /// The packed declarations and bodies of one file. It rides on an
+    /// `imports` raw edge that the resolver never turns into a graph edge.
+    Types { decls: String, bodies: String },
 }
 
 /// One export record of a TS or JS file, for barrel resolution.

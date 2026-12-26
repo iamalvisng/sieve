@@ -23,6 +23,7 @@ use crate::container::{container_lang_of, extract_container};
 use crate::extract::{file_residual, Extractor, RawEdge};
 use crate::generic::{generic_lang_of, GenericExtractor};
 use crate::resolve::{resolve_edges_with_context, GoModule};
+use crate::rust_crates::{CrateSource, Locks};
 use crate::rust_tree::{packages, RustPackage};
 use crate::stamp::extractor_stamp;
 
@@ -136,12 +137,32 @@ fn carry_meaning_layer(nodes: &mut [Node], prior: &HashMap<String, PriorNode>) {
 pub fn build_graph(root: &Path, context_dir: &Path) -> std::io::Result<Graph> {
     let files = collect_files(root, context_dir, None)?;
     let go_modules = discover_go_modules(root, &files)?;
-    let rust_packages = discover_rust_packages(root, &files);
+    let locks = discover_locks(root, &files);
+    let rust_packages = discover_rust_packages(root, &files, &locks);
+    let crates = CrateSource::of_machine(locks, None, false);
     let (mut graph, mut raw_edges) = build_graph_with_raw(root, context_dir)?;
     stamp_cs_projects(root, &files, &mut raw_edges);
-    graph.edges = resolve_edges_with_context(&graph.nodes, &raw_edges, &go_modules, &rust_packages);
+    graph.edges = resolve_edges_with_context(
+        &graph.nodes,
+        &raw_edges,
+        &go_modules,
+        &rust_packages,
+        Some(&crates),
+    );
     graph.meta.edge_count = graph.edges.len();
     Ok(graph)
+}
+
+/// The Rust packages of the repo at `root`, and the source of the crates that
+/// they use.
+pub fn rust_packages_of(
+    root: &Path,
+    context_dir: &Path,
+) -> std::io::Result<(Vec<RustPackage>, CrateSource)> {
+    let files = collect_files(root, context_dir, None)?;
+    let locks = discover_locks(root, &files);
+    let packages = discover_rust_packages(root, &files, &locks);
+    Ok((packages, CrateSource::of_machine(locks, None, false)))
 }
 
 /// Finds every `go.mod` under `files` and reads its `module` path, for Go
@@ -299,21 +320,31 @@ fn go_work_uses(text: &str) -> Vec<String> {
     out
 }
 
-/// Reads every `Cargo.toml` under `files` for the Rust crate table. A
-/// manifest that cannot be read gives no package, so its files get no
-/// exact link.
-fn discover_rust_packages(root: &Path, files: &[PathBuf]) -> Vec<RustPackage> {
-    let rels: Vec<String> = files.iter().map(|f| to_slash(f)).collect();
-    let manifests: Vec<(String, String)> = files
+/// The directory and the text of each file with this name.
+fn read_named(root: &Path, files: &[PathBuf], name: &str) -> Vec<(String, String)> {
+    files
         .iter()
-        .filter(|rel| rel.file_name().and_then(|n| n.to_str()) == Some("Cargo.toml"))
+        .filter(|rel| rel.file_name().and_then(|n| n.to_str()) == Some(name))
         .filter_map(|rel| {
             let bytes = fs::read(root.join(rel)).ok()?;
             let dir = rel.parent().map(to_slash).unwrap_or_default();
             Some((dir, String::from_utf8(bytes).ok()?))
         })
-        .collect();
-    packages(&manifests, &rels)
+        .collect()
+}
+
+/// Reads every `Cargo.lock` under `files`: the versions of the crates that
+/// are not in the repo.
+fn discover_locks(root: &Path, files: &[PathBuf]) -> Locks {
+    Locks::new(&read_named(root, files, "Cargo.lock"))
+}
+
+/// Reads every `Cargo.toml` under `files` for the Rust crate table. A
+/// manifest that cannot be read gives no package, so its files get no
+/// exact link.
+fn discover_rust_packages(root: &Path, files: &[PathBuf], locks: &Locks) -> Vec<RustPackage> {
+    let rels: Vec<String> = files.iter().map(|f| to_slash(f)).collect();
+    packages(&read_named(root, files, "Cargo.toml"), &rels, locks)
 }
 
 /// Stamps the C# project facts on the raw edges. A repo with no `.cs` file
@@ -494,12 +525,13 @@ pub fn claims(rel: &Path) -> bool {
 }
 
 /// Whether the link or the walk reads `rel` from disk: a scope marker, a Go
-/// module file, a pnpm workspace file, a Cargo manifest or a C# project file.
+/// module file, a pnpm workspace file, a Cargo manifest or lock file, or a C#
+/// project file.
 /// An edit to such a file can change the links of other files.
 pub fn read_at_link(rel: &Path) -> bool {
     let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
     SCOPE_MARKERS.contains(&name)
-        || matches!(name, "go.work" | "pnpm-workspace.yaml")
+        || matches!(name, "go.work" | "pnpm-workspace.yaml" | "Cargo.lock")
         || [".csproj", ".props", ".targets"]
             .iter()
             .any(|ext| name.ends_with(ext))
@@ -942,6 +974,7 @@ fn build_guarded(
     drop(new_cache);
     timer.lap("prints and nodes");
 
+    let crate_dir = context_dir.join(".cache");
     let (graph, raw_edges) = link_core(
         root,
         &files,
@@ -950,6 +983,7 @@ fn build_guarded(
         languages,
         &mut timer,
         None,
+        (Some(&crate_dir), !opts.read_only),
         || {
             prior
                 .join()
@@ -976,6 +1010,8 @@ fn build_guarded(
 /// The link pass shared by the build and the warm patch: module tables,
 /// scopes, raw edge resolution and the meaning carry. `prior` runs after the
 /// link, so a build can read the prior wiring on a thread beside it.
+/// `crate_cache` is the directory for the facts of the crates outside the
+/// repo, with true when this run can write there.
 #[allow(clippy::too_many_arguments)]
 fn link_core(
     root: &Path,
@@ -985,17 +1021,26 @@ fn link_core(
     languages: BTreeSet<String>,
     timer: &mut crate::timing::Timer,
     scopes: Option<&mut ScopeMemo>,
+    crate_cache: (Option<&Path>, bool),
     prior: impl FnOnce() -> std::io::Result<HashMap<String, PriorNode>>,
 ) -> std::io::Result<(Graph, Vec<RawEdge>)> {
     let go_modules = discover_go_modules(root, files)?;
     timer.lap("go modules");
-    let rust_packages = discover_rust_packages(root, files);
+    let locks = discover_locks(root, files);
+    let rust_packages = discover_rust_packages(root, files, &locks);
+    let crates = CrateSource::of_machine(locks, crate_cache.0, crate_cache.1);
     timer.lap("rust packages");
     stamp_cs_projects(root, files, &mut raw_edges);
     timer.lap("cs projects");
     let mut graph = assemble(root, files, nodes, &raw_edges, languages, scopes);
     timer.lap("modules and assemble");
-    graph.edges = resolve_edges_with_context(&graph.nodes, &raw_edges, &go_modules, &rust_packages);
+    graph.edges = resolve_edges_with_context(
+        &graph.nodes,
+        &raw_edges,
+        &go_modules,
+        &rust_packages,
+        Some(&crates),
+    );
     graph.meta.edge_count = graph.edges.len();
     timer.lap("link");
     carry_meaning_layer(&mut graph.nodes, &prior()?);
@@ -1106,6 +1151,7 @@ pub fn fresh_entry(
 /// tree, byte for byte after serialization.
 pub fn link_entries(
     root: &Path,
+    context_dir: &Path,
     files: &[PathBuf],
     cache: &ExtractCache,
     prior: &Graph,
@@ -1137,6 +1183,7 @@ pub fn link_entries(
         languages,
         &mut timer,
         None,
+        (Some(&context_dir.join(".cache")), false),
         || Ok(prior_nodes),
     )?;
     Ok(graph)
@@ -1168,6 +1215,7 @@ impl Moved {
 /// A C# repo stamps its raw edges, so it keeps the copy and gives `None`.
 pub fn link_entries_moving(
     root: &Path,
+    context_dir: &Path,
     files: &[PathBuf],
     cache: &mut ExtractCache,
     prior: &Graph,
@@ -1177,7 +1225,7 @@ pub fn link_entries_moving(
         .iter()
         .any(|f| f.extension().is_some_and(|e| e == "cs"))
     {
-        return Ok((link_entries(root, files, cache, prior)?, None));
+        return Ok((link_entries(root, context_dir, files, cache, prior)?, None));
     }
     let mut timer = crate::timing::Timer::start();
     let mut nodes = Vec::new();
@@ -1211,6 +1259,7 @@ pub fn link_entries_moving(
         languages,
         &mut timer,
         Some(scopes),
+        (Some(&context_dir.join(".cache")), false),
         || Ok(prior_nodes),
     )?;
     Ok((graph, Some(Moved { files: moved, raw })))
@@ -2505,7 +2554,14 @@ mod tests {
                 .expect("claimed");
             cache.files.insert(id, entry);
         }
-        let linked = link_entries(&dir.path, &files, &cache, &built.graph).expect("link");
+        let linked = link_entries(
+            &dir.path,
+            &dir.path.join("sieve"),
+            &files,
+            &cache,
+            &built.graph,
+        )
+        .expect("link");
         assert_eq!(
             serde_json::to_vec(&built.graph).expect("json"),
             serde_json::to_vec(&linked).expect("json")
@@ -2520,7 +2576,8 @@ mod tests {
             .expect("entry")
             .expect("claimed");
         cache.files.insert("a.ts".to_string(), entry);
-        let linked = link_entries(&dir.path, &files, &cache, &linked).expect("link");
+        let linked = link_entries(&dir.path, &dir.path.join("sieve"), &files, &cache, &linked)
+            .expect("link");
         let rebuilt = build_graph_cached_with(
             &dir.path,
             &context_dir,

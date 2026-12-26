@@ -14,7 +14,9 @@ use crate::go_index::GoIndex;
 use crate::java_index::JavaIndex;
 use crate::kt_index::KtIndex;
 use crate::py_tree::{Outcome as PyOutcome, PyIndex};
-use crate::rust_tree::{Outcome, RustIndex, RustPackage};
+use crate::rust_crates::CrateSource;
+use crate::rust_link::{Found, RustCalls};
+use crate::rust_tree::RustPackage;
 
 /// Known source extensions `resolveImport` probes, in probe order.
 const EXTS: [&str; 9] = [
@@ -67,7 +69,7 @@ struct Indexes<'a> {
     /// or `main.rs`, for `resolveRustUse`.
     rust_crate_roots: Vec<String>,
     /// The Rust module tree and items, for exact Rust call links.
-    rust: RustIndex,
+    rust: RustCalls,
     /// The Python module map, for exact Python call links.
     py: PyIndex,
     /// The Go package index, for exact Go call links.
@@ -112,19 +114,21 @@ pub fn resolve_edges_with_go_modules(
     raw: &[RawEdge],
     go_modules: &[GoModule],
 ) -> Vec<Edge> {
-    resolve_edges_with_context(nodes, raw, go_modules, &[])
+    resolve_edges_with_context(nodes, raw, go_modules, &[], None)
 }
 
 /// Resolves every raw edge like [`resolve_edges_with_go_modules`], and also
 /// follows the module tree of `rust_packages` for exact Rust call links.
+/// `crates` gives the sources of the crates that are not in the repo.
 pub fn resolve_edges_with_context(
     nodes: &[Node],
     raw: &[RawEdge],
     go_modules: &[GoModule],
     rust_packages: &[RustPackage],
+    crates: Option<&CrateSource>,
 ) -> Vec<Edge> {
     let mut idx = build_indexes(nodes, raw);
-    idx.rust = RustIndex::build(raw, rust_packages);
+    idx.rust = RustCalls::build(raw, rust_packages, crates);
     idx.py = PyIndex::build(nodes, raw);
     idx.go = GoIndex::build(raw, go_modules);
     idx.java = JavaIndex::build(raw);
@@ -143,10 +147,11 @@ pub fn resolve_edges_with_context(
         .map(|e| seen.insert((e.source.as_str(), e.relation.as_str(), e.target.as_str())))
         .collect();
     let mut keep = keep.into_iter();
-    let out: Vec<Edge> = all
+    let mut out: Vec<Edge> = all
         .into_iter()
         .filter(|_| keep.next().unwrap_or(false))
         .collect();
+    idx.rust.add_links(&mut out);
     out
 }
 
@@ -328,7 +333,7 @@ fn build_indexes<'a>(nodes: &'a [Node], raw: &'a [RawEdge]) -> Indexes<'a> {
         c_files_by_suffix,
         php_files_by_suffix,
         rust_crate_roots,
-        rust: RustIndex::default(),
+        rust: RustCalls::default(),
         py: PyIndex::default(),
         go: GoIndex::default(),
         java: JavaIndex::default(),
@@ -403,7 +408,7 @@ fn owner_of(node: &Node) -> Option<String> {
 fn resolve_one(raw: &RawEdge, idx: &Indexes, go_modules: &[GoModule]) -> Option<Edge> {
     // An export record (`export ... from`, a local export name) feeds the
     // barrel walk only. It never becomes an `imports` graph edge.
-    if raw.reexport.is_some() || matches!(raw.rust, Some(RustRec::File { .. })) {
+    if raw.reexport.is_some() || matches!(raw.rust, Some(RustRec::Types { .. })) {
         return None;
     }
     match raw.relation {
@@ -622,26 +627,25 @@ fn resolve_calls(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
             confidence,
         });
     }
-    let proven = match &raw.rust {
-        Some(RustRec::SameFile { target }) => Some(target.clone()),
-        Some(RustRec::Call {
-            mods,
-            path,
-            generic,
-        }) => {
-            match idx.rust.resolve_call(&raw.file, mods, path, *generic) {
-                Outcome::Target(id) => Some(id),
-                // A failed lookup for an `as` rename drops the edge.
-                Outcome::Drop => return None,
-                Outcome::Unknown => None,
+    if let Some(RustRec::Call { line }) = &raw.rust {
+        match idx.rust.find(&raw.file, *line, name) {
+            Found::Link(target, confidence) => {
+                return Some(Edge {
+                    source: raw.source.clone(),
+                    target: target.to_string(),
+                    relation: Relation::Calls,
+                    confidence,
+                })
             }
+            // The call has a target that is no function of the repo.
+            Found::Outside => return None,
+            Found::Unknown => {}
         }
-        _ => None,
-    };
-    let proven = proven.or_else(|| match &raw.py {
+    }
+    let proven = match &raw.py {
         Some(PyRec::SameFile { target }) => Some(target.clone()),
         _ => None,
-    });
+    };
     if let Some(target) = proven.filter(|t| idx.node_ids.contains(t.as_str())) {
         return Some(Edge {
             source: raw.source.clone(),

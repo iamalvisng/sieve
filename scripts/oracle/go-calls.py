@@ -72,6 +72,13 @@ def read_scip(path):
                     elif h == 2: o["sym"] = x.decode()
                     elif h == 3: o["role"] = x
                     elif h == 7: o["enc"] = rng(packed(x))
+                    elif h in (8, 9, 10, 11):  # newer SCIP: typed range messages
+                        m = {f: v for f, _, v in fields(x)}
+                        if h in (8, 10):
+                            t = (m.get(1, 0), m.get(2, 0), m.get(1, 0), m.get(3, 0))
+                        else:
+                            t = (m.get(1, 0), m.get(2, 0), m.get(3, 0), m.get(4, 0))
+                        o["range" if h < 10 else "enc"] = t
                 occs.append(o)
         docs.append((rel, occs))
     return docs

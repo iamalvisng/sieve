@@ -10,6 +10,7 @@ pub mod relations;
 pub mod skeleton;
 #[cfg(test)]
 mod test_support;
+pub mod unlinked;
 pub mod viz;
 pub mod workspace;
 

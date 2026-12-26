@@ -211,7 +211,7 @@ fn test_rsx1_glob_conflict_no_edge() {
 }
 
 #[test]
-fn test_rsx1_glob_item_macro_no_edge() {
+fn test_rsx1_item_macro_cannot_replace_an_item() {
     let tree = |a: &'static str| {
         calls(&[
             ("src/lib.rs", "mod a;\nuse a::*;\nfn g() { f(); }\n"),
@@ -224,11 +224,11 @@ fn test_rsx1_glob_item_macro_no_edge() {
         "{control:?}"
     );
     let got = tree("pub fn f() {}\nmake_items! { }\n");
-    assert!(!any_extracted_to(&got, "src/a.rs"), "{got:?}");
+    assert!(extracted(&got, "src/lib.rs#g", "src/a.rs#f"), "{got:?}");
 }
 
 #[test]
-fn test_rsx1_external_glob_blocks() {
+fn test_rsx1_external_glob_beside_a_repo_glob_links() {
     let got = calls(&[
         (
             "src/lib.rs",
@@ -236,7 +236,8 @@ fn test_rsx1_external_glob_blocks() {
         ),
         ("src/a.rs", "pub fn f() {}\n"),
     ]);
-    assert!(!any_extracted_to(&got, "src/a.rs"), "{got:?}");
+    // Two globs with the name do not compile, so `ext` has no `f`.
+    assert!(extracted(&got, "src/lib.rs#g", "src/a.rs#f"), "{got:?}");
 }
 
 #[test]
@@ -293,13 +294,16 @@ fn test_rsx1_type_param_shadow_path_no_edge() {
 }
 
 #[test]
-fn test_rsx1_file_in_two_roots_no_edge() {
+fn test_rsx1_file_in_two_roots_links_its_one_node() {
     let got = calls(&[
         ("src/lib.rs", "mod common;\nfn g() { common::f(); }\n"),
         ("src/main.rs", "mod common;\nfn main() {}\n"),
         ("src/common.rs", "pub fn f() {}\n"),
     ]);
-    assert!(!any_extracted_to(&got, "src/common.rs"), "{got:?}");
+    assert!(
+        extracted(&got, "src/lib.rs#g", "src/common.rs#f"),
+        "{got:?}"
+    );
 }
 
 #[test]
@@ -359,7 +363,7 @@ fn test_rsx1_package_roots_and_workspace_edition() {
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let pkgs = packages(&manifests, &files);
+    let pkgs = packages(&manifests, &files, &Default::default());
     assert_eq!(pkgs.len(), 1);
     assert_eq!(pkgs[0].edition, 2021);
     assert_eq!(
@@ -479,7 +483,7 @@ fn test_rsx1_path_diamond_bounded() {
         .map(|(a, b)| (a.as_str(), b.as_str()))
         .collect();
     let got = calls(&refs);
-    assert!(!any_extracted_to(&got, "src/d0.rs"), "{got:?}");
+    assert!(extracted(&got, "src/lib.rs#g", "src/d0.rs#f"), "{got:?}");
 }
 
 #[test]
@@ -500,7 +504,7 @@ fn test_rsx1_edition_2015_stops() {
 }
 
 #[test]
-fn test_rsx1_use_chain_limit_is_8_links() {
+fn test_rsx1_use_chain_is_followed_to_its_end() {
     let chain = |len: usize| {
         let mut files: Vec<(String, String)> = vec![(
             "src/lib.rs".to_string(),
@@ -527,11 +531,11 @@ fn test_rsx1_use_chain_limit_is_8_links() {
         "{short:?}"
     );
     let long = chain(14);
-    assert!(!any_extracted_to(&long, "src/m13.rs"), "{long:?}");
+    assert!(extracted(&long, "src/lib.rs#g", "src/m13.rs#f"), "{long:?}");
 }
 
 #[test]
-fn test_rsx1_lookup_limit_is_256() {
+fn test_rsx1_lookup_follows_many_globs() {
     let tree = |globs: usize| {
         let mut lib = String::from("mod target;\nuse target::*;\n");
         let mut files: Vec<(String, String)> = Vec::new();
@@ -554,7 +558,10 @@ fn test_rsx1_lookup_limit_is_256() {
         "{few:?}"
     );
     let many = tree(300);
-    assert!(!any_extracted_to(&many, "src/target.rs"), "{many:?}");
+    assert!(
+        extracted(&many, "src/lib.rs#g", "src/target.rs#f"),
+        "{many:?}"
+    );
 }
 
 #[test]
@@ -585,7 +592,7 @@ fn test_rsx1_item_and_use_both_match_no_edge() {
 }
 
 #[test]
-fn test_rsx1_cfg_on_mod_no_edge() {
+fn test_rsx1_cfg_on_one_mod_links() {
     let tree = |attr: &'static str| {
         calls(&[
             (
@@ -601,7 +608,8 @@ fn test_rsx1_cfg_on_mod_no_edge() {
         "{control:?}"
     );
     let got = tree("#[cfg(unix)]\n");
-    assert!(!any_extracted_to(&got, "src/a.rs"), "{got:?}");
+    // Without `unix` the call does not compile, so there is one target.
+    assert!(extracted(&got, "src/lib.rs#g", "src/a.rs#f"), "{got:?}");
 }
 
 #[test]
@@ -924,17 +932,23 @@ fn test_rsx2_target_dep_after_plain_dep_blocks() {
 }
 
 #[test]
-fn test_rsx2_item_macro_blocks_extern_fallback() {
-    let got = ws(&[
-        ("a/Cargo.toml", &pkg("a", "")),
-        ("a/src/lib.rs", A_F),
-        ("b/Cargo.toml", &pkg("b", DEP_A)),
-        (
-            "b/src/lib.rs",
-            "macro_rules! m { () => {} }\nm!();\npub fn g() { a::f(); }\n",
-        ),
-    ]);
+fn test_rsx2_unknown_item_macro_blocks_extern_fallback() {
+    let tree = |line: &str| {
+        ws(&[
+            ("a/Cargo.toml", &pkg("a", "")),
+            ("a/src/lib.rs", A_F),
+            ("b/Cargo.toml", &pkg("b", DEP_A)),
+            (
+                "b/src/lib.rs",
+                &format!("{line}\npub fn g() {{ a::f(); }}\n"),
+            ),
+        ])
+    };
+    let got = tree("ext::make!();");
     assert!(!any_extracted_to(&got, "a/src/lib.rs"), "{got:?}");
+    // The body of this macro declares nothing.
+    let got = tree("macro_rules! m { () => {} }\nm!();");
+    assert!(any_extracted_to(&got, "a/src/lib.rs"), "{got:?}");
 }
 
 #[test]
@@ -1026,26 +1040,32 @@ fn test_rsx3_generic_impl() {
 }
 
 #[test]
-fn test_rsx3_trait_impl_same_name_blocks() {
+fn test_rsx3_inherent_function_comes_before_a_trait_one() {
     let got = calls(&[(
         "src/lib.rs",
         "struct T;\ntrait Tr { fn f(); }\nimpl T { fn f() {} }\nimpl Tr for T { fn f() {} }\nfn g() { T::f(); }\n",
     )]);
-    no_ext(&got, "src/lib.rs#g");
+    // `f` is the one of the trait, and `f~2` the one of the type.
+    one_ext(&got, "src/lib.rs#g", "src/lib.rs#f~2");
 }
 
 #[test]
-fn test_rsx3_cfg_impl_blocks() {
+fn test_rsx3_cfg_impl_links_when_no_trait_has_the_name() {
     let got = calls(&[(
         "src/lib.rs",
         "struct T;\n#[cfg(unix)]\nimpl T { fn f() {} }\nfn g() { T::f(); }\n",
+    )]);
+    one_ext(&got, "src/lib.rs#g", "src/lib.rs#f");
+    let got = calls(&[(
+        "src/lib.rs",
+        "struct T;\n#[cfg(unix)]\nimpl T { fn f() {} }\ntrait Tr { fn f(); }\nfn g() { T::f(); }\n",
     )]);
     no_ext(&got, "src/lib.rs#g");
     let got = calls(&[(
         "src/lib.rs",
         "struct T;\nimpl T {\n#[cfg(unix)]\nfn f() {} }\nfn g() { T::f(); }\n",
     )]);
-    no_ext(&got, "src/lib.rs#g");
+    one_ext(&got, "src/lib.rs#g", "src/lib.rs#f");
     let got = calls(&[(
         "src/lib.rs",
         "struct T;\nimpl T { fn f() {} }\nimpl T { fn f() {} }\nfn g() { T::f(); }\n",
@@ -1054,12 +1074,12 @@ fn test_rsx3_cfg_impl_blocks() {
 }
 
 #[test]
-fn test_rsx3_type_alias_blocks() {
+fn test_rsx3_type_alias_links_its_type() {
     let got = calls(&[(
         "src/lib.rs",
         "struct S;\ntype T = S;\nimpl S { fn f() {} }\nfn g() { T::f(); }\n",
     )]);
-    no_ext(&got, "src/lib.rs#g");
+    one_ext(&got, "src/lib.rs#g", "src/lib.rs#f");
     // An impl through an alias adds a second candidate for `S`.
     let got = calls(&[(
         "src/lib.rs",
@@ -1087,13 +1107,13 @@ fn test_rsx3_enum_variant_not_fn() {
 }
 
 #[test]
-fn test_rsx3_self_in_trait_body_no_edge() {
+fn test_rsx3_self_is_open_in_a_trait_and_known_in_an_impl() {
     let got = calls(&[(
         "src/lib.rs",
         "struct T;\nimpl T { fn f() {} }\ntrait Tr { fn h() { Self::f(); } }\nimpl Tr for T { fn k() { Self::f(); } }\n",
     )]);
     no_ext(&got, "src/lib.rs#h");
-    no_ext(&got, "src/lib.rs#k");
+    one_ext(&got, "src/lib.rs#k", "src/lib.rs#f");
 }
 
 #[test]
@@ -1158,12 +1178,13 @@ fn test_rsx3_blanket_impl_with_private_inherent() {
 }
 
 #[test]
-fn test_rsx3_turbofish_with_specialized_impls_no_edge() {
+fn test_rsx3_turbofish_links_the_impl_that_fits() {
     let got = calls(&[(
         "src/lib.rs",
-        "struct T<X>(X);\nimpl T<u8> { fn f() {} }\nimpl T<u16> { fn h() {} }\nfn g() { T::<u8>::f(); }\n",
+        "struct T<X>(X);\nimpl T<u8> { fn f() {} }\nimpl T<u16> { fn h() {} }\nfn g() { T::<u8>::f(); }\nfn k() { T::<u16>::f(); }\n",
     )]);
-    no_ext(&got, "src/lib.rs#g");
+    one_ext(&got, "src/lib.rs#g", "src/lib.rs#f");
+    no_ext(&got, "src/lib.rs#k");
 }
 
 #[test]
