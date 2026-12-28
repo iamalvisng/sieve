@@ -12,8 +12,8 @@ use serde::Serialize;
 
 use sieve_core::concept::{read_nodes, Manifest};
 use sieve_core::fingerprint::{
-    decode_source, fingerprint_mtime_ms, fingerprint_path, hash_source, probe_drift_walk,
-    read_fingerprint,
+    decode_source, fingerprint_mtime_ms, fingerprint_path, graph_of_another_version, hash_source,
+    last_only_dirs, probe_drift_walk, read_fingerprint,
 };
 use sieve_core::lookup::{wiring_stamp, Lookup};
 use sieve_core::walk::walk_repo;
@@ -104,9 +104,6 @@ pub fn check_graph(root: &Path, context_dir: &Path) -> io::Result<GraphCheck> {
     // A stopped build is not tried again until the ceiling rises. The
     // marker check comes first, so a skip reads no fingerprint.
     crate::guard::skip_if_stopped(context_dir)?;
-    // The last build's `--only-dir` whitelist rides in the fingerprint.
-    let stamp = crate::extractor_stamp();
-    let fp = read_fingerprint(&fingerprint_path(context_dir, &stamp), &stamp);
     let wiring_path = context_dir.join(".graph").join("wiring.json");
     let Ok(bytes) = std::fs::read(&wiring_path) else {
         return Ok(GraphCheck {
@@ -124,8 +121,10 @@ pub fn check_graph(root: &Path, context_dir: &Path) -> io::Result<GraphCheck> {
     };
     let committed: Graph = serde_json::from_slice(&bytes).map_err(io::Error::other)?;
 
+    let record = fingerprint_path(context_dir, &crate::extractor_stamp());
     let mut opts = BuildOptions {
-        only_dirs: fp.and_then(|fp| fp.only_dirs).unwrap_or_default(),
+        // The last build's `--only-dir` whitelist rides in its record.
+        only_dirs: last_only_dirs(context_dir, &record),
         no_reuse: false,
         // Nothing writes a file at all.
         read_only: true,
@@ -251,6 +250,10 @@ pub fn check_graph_lookup(root: &Path, context_dir: &Path) -> io::Result<LookupC
     let Some(fp) = read_fingerprint(&fp_path, &ext_stamp) else {
         return Ok(LookupCheck::NoLookup);
     };
+    // The record does not describe a graph that another version wrote.
+    if graph_of_another_version(context_dir, &fp_path) {
+        return Ok(LookupCheck::NoLookup);
+    }
     let fp_ms = fingerprint_mtime_ms(&fp_path);
     let (drift, _) = probe_drift_walk(root, &fp, false, fp_ms, crate::build::is_claimed)?;
     let drift_files = drift.added.len() + drift.changed.len() + drift.removed.len();

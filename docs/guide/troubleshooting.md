@@ -24,8 +24,8 @@ To rebuild, run `sieve build`. Add `--no-reuse` to parse every file again.
   index does not hold yet.
 - A file whose code nests more than 5,000 levels deep has no symbols. `sieve build`
   names it.
-- After an update of Sieve, run `sieve build` once, so that the new version reads
-  your files.
+- After an update of Sieve, restart your agents. An open session keeps the old
+  version and gives its answers.
 - A folder that the walk skips by default needs `--include-dir <name>`.
 - A nested Git clone needs `--follow-nested-repos`. A submodule needs `--follow-submodules`.
 

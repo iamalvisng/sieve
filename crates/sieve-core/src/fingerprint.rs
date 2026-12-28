@@ -143,6 +143,58 @@ pub fn read_fingerprint(path: &Path, stamp: &str) -> Option<Fingerprint> {
     Some(fp)
 }
 
+/// The newest record of any Sieve version, with its mtime.
+fn newest_record(context_dir: &Path) -> Option<(SystemTime, PathBuf)> {
+    fs::read_dir(context_dir.join(".cache"))
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            name.starts_with("fingerprint.") && name.ends_with(".json")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .max()
+}
+
+/// Whether another Sieve version wrote the graph on disk after the record at
+/// `fp_path`. Each version has its own record, but all of them share one
+/// graph file. A build writes the graph and then its record under the build
+/// lock, so the graph of this version is never newer than its record. A newer
+/// graph with no newer record, as after a `git pull`, is no other build.
+pub fn graph_of_another_version(context_dir: &Path, fp_path: &Path) -> bool {
+    let mtime = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let graph = mtime(&context_dir.join(".graph").join("wiring.json"));
+    matches!((graph, mtime(fp_path)), (Some(graph), Some(own)) if graph > own)
+        && newest_record(context_dir).is_some_and(|(_, path)| path != fp_path)
+}
+
+/// The `--only-dir` list of the last build of this Sieve version, from the
+/// record at `fp_path`. When that record is missing, as after an update, the
+/// newest record of any version gives it, if that record is not older than
+/// the graph on disk. An older version that is still open repeats its own old
+/// limit, so its record never wins over the own one.
+pub fn last_only_dirs(context_dir: &Path, fp_path: &Path) -> Vec<String> {
+    /// The one field that this read keeps.
+    #[derive(Deserialize)]
+    struct Lean {
+        #[serde(rename = "onlyDirs", default)]
+        only_dirs: Vec<String>,
+    }
+    let path = if fp_path.is_file() {
+        Some(fp_path.to_path_buf())
+    } else {
+        let graph = context_dir.join(".graph").join("wiring.json");
+        let graph = fs::metadata(graph).and_then(|m| m.modified()).ok();
+        newest_record(context_dir)
+            .filter(|(record, _)| graph.is_none_or(|graph| *record >= graph))
+            .map(|(_, path)| path)
+    };
+    path.and_then(|path| fs::read(path).ok())
+        .and_then(|body| serde_json::from_slice::<Lean>(&body).ok())
+        .map_or_else(Vec::new, |lean| lean.only_dirs)
+}
+
 /// Moves a fingerprint's walk start to now, after a probe hashed every racy
 /// file and found no drift (git's way to clear the racy state). The prints stay.
 ///

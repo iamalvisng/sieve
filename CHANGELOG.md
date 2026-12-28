@@ -5,6 +5,21 @@ All notable changes to this project are in this file.
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.15] - 2026-12-28
+
+This release keeps your index right when an old and a new version of Sieve run at the same time, as in a session that was open during an update.
+
+After the update, restart your agents. You do not need to run `sieve build`.
+
+### Fixed
+
+- Two versions of Sieve can use one index. An agent session that was open during an update keeps the old version. After an edit, that session wrote its index over the new one, and the new version then gave the old answers, for example "no symbol named Button". The new version now sees this and reads your files again.
+- The first query after an update keeps the `--only-dir` limit of the last build. Before, it read the whole repo.
+
+### Correction to 0.2.14
+
+- The notes of 0.2.14 say that the old index answers until you run `sieve build`. That is wrong. The first query after an update reads your files again by itself. Only a session of the old version that is still open could bring the old answers back. If you see them in 0.2.14, close that session and run `sieve build` once.
+
 ## [0.2.14] - 2026-12-28
 
 This release makes `sieve callers` and `sieve impact` work on React components, and one deeply nested file no longer stops the build.

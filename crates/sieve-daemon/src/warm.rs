@@ -23,8 +23,8 @@ use std::time::{Duration, Instant, SystemTime};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use sieve_core::askindex::{ask_index_path, build_ask_index, doc_of, write_ask_index};
 use sieve_core::fingerprint::{
-    decode_source, fingerprint_path, hash_source, read_fingerprint, walk_start_ms,
-    write_fingerprint, Fingerprint, Print,
+    decode_source, fingerprint_path, graph_of_another_version, hash_source, read_fingerprint,
+    walk_start_ms, write_fingerprint, Fingerprint, Print,
 };
 use sieve_core::lock::{self, LockGuard};
 use sieve_core::walk::{
@@ -1437,7 +1437,9 @@ impl Warm {
             let path = self.context_dir.join(".graph").join("wiring.json");
             serde_json::from_slice(&fs::read(path).ok()?).ok()
         });
-        self.record = fp;
+        // A graph that another Sieve version wrote has no record here, so the
+        // next step is a probe, and the probe rebuilds.
+        self.record = fp.filter(|_| !graph_of_another_version(&self.context_dir, &fp_path));
         self.fp_stat = id;
         self.graph = graph.map(Arc::new);
         // The parts and the word index belong to the graph they came from.
@@ -2602,6 +2604,42 @@ mod tests {
         // The next call reloads from disk and shows both edits.
         assert!(shows(&root, &ctx, "sigma"));
         assert!(shows(&root, &ctx, "tau"));
+        forget(&root, &ctx);
+    }
+
+    /// Another Sieve version writes its graph over the one on disk. The graph
+    /// in memory still answers with no probe. When this process must read the
+    /// disk again, it puts the right graph back first.
+    #[test]
+    fn a_graph_of_another_version_on_disk_is_never_used() {
+        let (_s, root, ctx) = repo("other-version");
+        trace(&root, &ctx, "alpha");
+        settle(&root, &ctx);
+        let wiring = ctx.join(".graph").join("wiring.json");
+        let read = || serde_json::from_slice::<Graph>(&fs::read(&wiring).unwrap()).unwrap();
+        let own = read();
+        let overwrite = || {
+            let mut other = own.clone();
+            other.nodes.retain(|n| n.name != "alpha");
+            std::thread::sleep(Duration::from_millis(20));
+            sieve_parse::write_wiring_and_lookup(&other, &ctx).unwrap();
+            let own = fingerprint_path(&ctx, &extractor_stamp());
+            fs::write(fingerprint_path(&ctx, "other"), fs::read(own).unwrap()).unwrap();
+        };
+        overwrite();
+        let probes = stats(&root, &ctx).probes;
+        assert!(trace(&root, &ctx, "alpha").contains("alpha"));
+        assert_eq!(stats(&root, &ctx).probes, probes);
+
+        // A second process of this version builds, so the record moves. Then
+        // the other version writes again.
+        sieve_parse::refresh::rebuild_graph_only(&root, &ctx).unwrap();
+        overwrite();
+        assert!(trace(&root, &ctx, "alpha").contains("alpha"));
+        assert_eq!(stats(&root, &ctx).probes, probes + 1);
+        assert!(read() == own);
+        trace(&root, &ctx, "alpha");
+        assert_eq!(stats(&root, &ctx).probes, probes + 1);
         forget(&root, &ctx);
     }
 

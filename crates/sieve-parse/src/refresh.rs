@@ -15,8 +15,9 @@ use std::sync::{Mutex, OnceLock};
 
 use sieve_core::askindex::{ask_index_path, build_ask_index, write_ask_index, Bag};
 use sieve_core::fingerprint::{
-    clear_racy_state, fingerprint_mtime_ms, fingerprint_path, probe_drift_racy, probe_drift_walk,
-    read_fingerprint, write_fingerprint, Drift, Fingerprint, Print,
+    clear_racy_state, fingerprint_mtime_ms, fingerprint_path, graph_of_another_version,
+    last_only_dirs, probe_drift_racy, probe_drift_walk, read_fingerprint, write_fingerprint, Drift,
+    Fingerprint, Print,
 };
 use sieve_core::lock::{self, LockGuard};
 use sieve_core::lookup::{self, wiring_stamp, Lookup, DEFAULT_WIRING_CAP_BYTES};
@@ -62,7 +63,10 @@ fn clear_racy_under_lock(
     let Ok(Some(_guard)) = LockGuard::acquire(context_dir) else {
         return;
     };
-    if read_fingerprint(fp_path, stamp).as_ref() == Some(fp) {
+    // A newer record would hide a graph that another version just wrote.
+    if !graph_of_another_version(context_dir, fp_path)
+        && read_fingerprint(fp_path, stamp).as_ref() == Some(fp)
+    {
         let _ = clear_racy_state(fp_path, fp, latest_racy_mtime_ms);
     }
 }
@@ -321,15 +325,14 @@ fn rebuild_inner(
     keep: bool,
     walked: Option<Vec<PathBuf>>,
 ) -> io::Result<(RebuildReport, Option<Kept>)> {
-    // The last build's `--only-dir` whitelist rides in the fingerprint, so
-    // a refresh walks the same set.
     // A stopped build is not tried again until the ceiling rises. The
     // marker check comes first, so a skip reads no fingerprint.
     crate::guard::skip_if_stopped(context_dir)?;
     let stamp = crate::extractor_stamp();
     let path = fingerprint_path(context_dir, &stamp);
-    let fp = read_fingerprint(&path, &stamp);
-    let only_dirs = fp.and_then(|fp| fp.only_dirs).unwrap_or_default();
+    // The last build's `--only-dir` whitelist rides in its record, so a
+    // refresh walks the same set.
+    let only_dirs = last_only_dirs(context_dir, &path);
     let mut opts = BuildOptions {
         only_dirs: only_dirs.clone(),
         no_reuse: false,
@@ -423,7 +426,13 @@ pub fn ensure_fresh_graph(
 
     let stamp = crate::extractor_stamp();
     let fp_path = fingerprint_path(context_dir, &stamp);
-    let fp = read_fingerprint(&fp_path, &stamp);
+    // A graph that another Sieve version wrote is not the one this record
+    // describes, so the record counts as missing.
+    let read_record = || {
+        let own = !graph_of_another_version(context_dir, &fp_path);
+        own.then(|| read_fingerprint(&fp_path, &stamp)).flatten()
+    };
+    let mut fp = read_record();
 
     let mut timer = crate::timing::Timer::start();
     regenerate_lookup(context_dir, &wiring_path);
@@ -493,7 +502,12 @@ pub fn ensure_fresh_graph(
     // cleaned the drift. Every rebuild writes the fingerprint last, so a
     // fingerprint that did not change means no rebuild ran meanwhile, and
     // the first probe still holds.
-    let unchanged = fp.is_some() && read_fingerprint(&fp_path, &stamp) == fp;
+    // With no usable record before the lock, a build that ended meanwhile may
+    // have written one, and then the probe decides.
+    let unchanged = fp.is_some() && read_record() == fp;
+    if fp.is_none() {
+        fp = read_record();
+    }
     let count = match &fp {
         None => None,
         Some(_) if unchanged => first_count,
@@ -758,6 +772,129 @@ mod tests {
             assert_eq!(read_wiring(&context_dir), read_wiring(&full_dir), "{rel}");
             fs::remove_dir_all(&full_dir).expect("remove full dir");
         }
+    }
+
+    /// Puts what another Sieve version leaves behind: its own graph, with no
+    /// symbol, and its own record, both newer than the record of this version.
+    fn other_version_builds(context_dir: &Path, only_dirs: Option<Vec<String>>) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut graph = read_wiring(context_dir);
+        graph.nodes.retain(|n| !n.id.contains('#'));
+        write_wiring_and_lookup(&graph, context_dir).expect("write the other graph");
+        let stamp = crate::extractor_stamp();
+        let own = read_fingerprint(&fingerprint_path(context_dir, &stamp), &stamp);
+        let other = Fingerprint {
+            extractor: "other".to_string(),
+            only_dirs,
+            ..own.expect("own record")
+        };
+        write_fingerprint(&fingerprint_path(context_dir, "other"), &other).expect("write record");
+    }
+
+    /// No file changed since the build of this version, but the graph on disk
+    /// is not its own. The refresh rebuilds once, and then it is quiet.
+    #[test]
+    fn a_graph_of_another_version_is_rebuilt_once() {
+        let dir = TempDir::new("other-version");
+        let root = &dir.path;
+        write_repo_file(root, "a.ts", "export function a() {}\n");
+        let context_dir = root.join("sieve");
+        rebuild_graph_only(root, &context_dir).expect("first build");
+        let own = read_wiring(&context_dir);
+        let opts = RefreshOptions::default();
+        assert!(!ensure_fresh_graph(root, &context_dir, &opts).refreshed);
+
+        other_version_builds(&context_dir, None);
+        assert_ne!(read_wiring(&context_dir), own);
+        let outcome = ensure_fresh_graph(root, &context_dir, &opts);
+        assert!(outcome.refreshed);
+        assert_eq!(outcome.changed_files, 0);
+        assert_eq!(read_wiring(&context_dir), own);
+        assert!(!ensure_fresh_graph(root, &context_dir, &opts).refreshed);
+    }
+
+    /// The first refresh after an update has no record of its own. It keeps
+    /// the folder limit of the build before the update.
+    #[test]
+    fn the_first_refresh_after_an_update_keeps_the_only_dir_limit() {
+        let dir = TempDir::new("update-only-dir");
+        let root = &dir.path;
+        write_repo_file(root, "in/a.ts", "export function a() {}\n");
+        write_repo_file(root, "other/b.ts", "export function b() {}\n");
+        let context_dir = root.join("sieve");
+        rebuild_graph_only(root, &context_dir).expect("first build");
+        other_version_builds(&context_dir, Some(vec!["in".to_string()]));
+        let own = fingerprint_path(&context_dir, &crate::extractor_stamp());
+        fs::remove_file(own).expect("remove the own record");
+
+        assert!(ensure_fresh_graph(root, &context_dir, &RefreshOptions::default()).refreshed);
+        let nodes = read_wiring(&context_dir).nodes;
+        assert!(nodes.iter().any(|n| n.path == "in/a.ts"));
+        assert!(!nodes.iter().any(|n| n.path == "other/b.ts"));
+    }
+
+    /// The own record is gone, but an update is not the reason: this version
+    /// wrote the graph. An older record of another version gives no limit.
+    #[test]
+    fn a_lost_record_does_not_bring_an_old_folder_limit_back() {
+        let dir = TempDir::new("lost-record");
+        let root = &dir.path;
+        write_repo_file(root, "in/a.ts", "export function a() {}\n");
+        write_repo_file(root, "other/b.ts", "export function b() {}\n");
+        let context_dir = root.join("sieve");
+        rebuild_graph_only(root, &context_dir).expect("first build");
+        other_version_builds(&context_dir, Some(vec!["in".to_string()]));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rebuild_graph_only(root, &context_dir).expect("build of this version");
+        let own = fingerprint_path(&context_dir, &crate::extractor_stamp());
+        fs::remove_file(own).expect("remove the own record");
+
+        assert!(ensure_fresh_graph(root, &context_dir, &RefreshOptions::default()).refreshed);
+        let nodes = read_wiring(&context_dir).nodes;
+        assert!(nodes.iter().any(|n| n.path == "other/b.ts"));
+    }
+
+    /// An older version that is still open writes its graph with its old folder
+    /// limit. That must not shrink the index that this version built since.
+    #[test]
+    fn the_folder_limit_of_another_version_does_not_shrink_the_index() {
+        let dir = TempDir::new("newer-record");
+        let root = &dir.path;
+        write_repo_file(root, "in/a.ts", "export function a() {}\n");
+        write_repo_file(root, "other/b.ts", "export function b() {}\n");
+        let context_dir = root.join("sieve");
+        rebuild_graph_only(root, &context_dir).expect("first build");
+        other_version_builds(&context_dir, Some(vec!["in".to_string()]));
+
+        write_repo_file(root, "in/a.ts", "export function a2() {}\n");
+        assert!(ensure_fresh_graph(root, &context_dir, &RefreshOptions::default()).refreshed);
+        let nodes = read_wiring(&context_dir).nodes;
+        assert!(nodes.iter().any(|n| n.path == "other/b.ts"));
+    }
+
+    /// A build that ends while a query waits for the lock leaves its own
+    /// record, so the query does not build a second time.
+    #[test]
+    fn a_build_that_ends_during_the_wait_is_enough() {
+        let dir = TempDir::new("wait-no-record");
+        let root = &dir.path;
+        write_repo_file(root, "a.ts", "export function a() {}\n");
+        let context_dir = root.join("sieve");
+        rebuild_graph_only(root, &context_dir).expect("first build");
+        other_version_builds(&context_dir, None);
+        let guard = LockGuard::acquire(&context_dir)
+            .expect("lock")
+            .expect("free lock");
+        let outcome = std::thread::scope(|scope| {
+            let query =
+                scope.spawn(|| ensure_fresh_graph(root, &context_dir, &RefreshOptions::default()));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            rebuild_graph_only(root, &context_dir).expect("build of the lock holder");
+            drop(guard);
+            query.join().expect("query")
+        });
+        assert!(!outcome.refreshed, "{outcome:?}");
+        assert_eq!(outcome.note, None);
     }
 
     /// An edit of `paths` moves the links of a file that did not change.

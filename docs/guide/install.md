@@ -46,7 +46,7 @@ cargo install --locked --git https://github.com/iamalvisng/sieve sieve-cli
 sieve --version
 ```
 
-Release 0.2.14 prints `0.2.14`.
+Release 0.2.15 prints `0.2.15`.
 
 ## Check a downloaded archive
 
@@ -65,8 +65,9 @@ The release also has a software bill of materials (SBOM).
 ## Updates
 
 The installer does not add an updater program. Sieve runs no update check.
-To update, run the install command for your channel again. Then run
-`sieve build` in each repo, so that the new version reads your files.
+To update, run the install command for your channel again. Then restart your
+agents, because an open session keeps the old version. The first query in each
+repo reads your files again with the new version.
 
 ## Next step
 
