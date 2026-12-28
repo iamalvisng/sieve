@@ -322,7 +322,7 @@ fn read_crate_with(root: &Path, fixed: &Fixed) -> Option<(CrateFacts, Fixed)> {
         };
         left = left.checked_sub(meta.len())?;
         let source = fs::read_to_string(&file).ok()?;
-        let tree = parser.parse(&source, None)?;
+        let tree = crate::deep::parse(&mut parser, &source)?;
         Some(Some(extract_outline(
             tree.root_node(),
             &source,
@@ -867,14 +867,16 @@ impl<'s> Store<'s> {
         let read: Mutex<Vec<(usize, Option<CrateFacts>)>> = Mutex::new(Vec::new());
         std::thread::scope(|scope| {
             for _ in 0..threads.min(open.len()) {
-                scope.spawn(|| loop {
-                    let Some(i) = queue.lock().ok().and_then(|mut q| q.next()) else {
-                        return;
-                    };
-                    let facts = places[*i].as_ref().and_then(|p| read_crate(p));
-                    if let Ok(mut r) = read.lock() {
-                        r.push((*i, facts));
-                    }
+                scope.spawn(|| {
+                    crate::deep::with_stack(|| loop {
+                        let Some(i) = queue.lock().ok().and_then(|mut q| q.next()) else {
+                            return;
+                        };
+                        let facts = places[*i].as_ref().and_then(|p| read_crate(p));
+                        if let Ok(mut r) = read.lock() {
+                            r.push((*i, facts));
+                        }
+                    });
                 });
             }
         });

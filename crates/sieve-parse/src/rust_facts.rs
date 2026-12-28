@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tree_sitter::{Node as TsNode, Parser};
+use tree_sitter::{Node as TsNode, Parser, Tree};
 
 use crate::types::{
     AdtDecl, AliasDecl, Arm, Bodies, Body, Decls, Expr, ExprId, FnDecl, Form, ImplDecl, Interner,
@@ -104,6 +104,17 @@ struct At<'s> {
     in_macro: bool,
     /// True below an attribute that can write the code again.
     rewritten: bool,
+    /// The levels of the macro arguments around this place. Each one is a
+    /// tree of its own.
+    levels: usize,
+}
+
+/// Parses the arguments of a macro, and gives the levels that count for the
+/// code in them. `None` when the macros around them nest too deep.
+fn parse_inner(parser: &mut Parser, inner: &str, at: At) -> Option<(Tree, usize)> {
+    let parsed = parser.parse(inner, None)?;
+    let levels = at.levels + crate::deep::depth(parsed.root_node());
+    (levels <= crate::deep::MAX_DEPTH).then_some((parsed, levels))
 }
 
 struct Pass<'a> {
@@ -212,6 +223,7 @@ fn extract(
         body: false,
         in_macro: false,
         rewritten: false,
+        levels: 0,
     };
     p.items(root, at);
     p.settle_typed();
@@ -1236,17 +1248,18 @@ impl Pass<'_> {
         };
         let mut all = Vec::new();
         for inner in parts {
-            let Some(parsed) = self.parser.parse(inner, None) else {
+            let Some((parsed, levels)) = parse_inner(self.parser, inner, at) else {
                 return;
             };
             if parsed.root_node().has_error() {
                 return;
             }
-            all.push((inner, parsed));
+            all.push((inner, parsed, levels));
         }
         let inner = self.new_scope(Some(at.scope), false, true);
-        for (src, parsed) in &all {
+        for (src, parsed, levels) in &all {
             let inside = At {
+                levels: *levels,
                 src,
                 row: 0,
                 scope: inner,
@@ -1912,13 +1925,14 @@ impl Pass<'_> {
         } else {
             format!("fn f(){{m({inner})}}")
         };
-        let parsed = self.parser.parse(&copy, None)?;
+        let (parsed, levels) = parse_inner(self.parser, &copy, at)?;
         let root = parsed.root_node();
         if root.has_error() {
             return None;
         }
         let inside = At {
             src: &copy,
+            levels,
             row: at.row + tree.start_position().row as u32,
             in_macro: true,
             ..at

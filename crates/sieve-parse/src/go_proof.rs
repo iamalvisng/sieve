@@ -86,13 +86,19 @@ impl GoFile {
     /// does not prove one same-file target. The record names the target by
     /// start line, and `extract_file` turns it into a node id. A call that
     /// needs other files gets a `Cross` record for the package index.
-    pub fn call_rec(&self, call: TsNode, name: &str, source: &str) -> Option<GoRec> {
+    pub fn call_rec<'a>(
+        &self,
+        root: TsNode<'a>,
+        call: TsNode<'a>,
+        name: &str,
+        source: &str,
+    ) -> Option<GoRec> {
         if self.stop {
             return None;
         }
         let src = source.as_bytes();
         let func = call.child_by_field_name("function")?;
-        let top = top_level(call)?;
+        let top = top_level(root, call)?;
         let binders = self.binders_of(top, src);
         let count = |n: &str| binders.get(n).map_or(0, Vec::len);
         let def = |line: u32, method: bool| GoRec::Def {
@@ -193,15 +199,9 @@ impl GoFile {
 }
 
 /// The child of `source_file` that holds `n`.
-fn top_level(n: TsNode) -> Option<TsNode> {
-    let mut cur = n;
-    loop {
-        let p = cur.parent()?;
-        if p.kind() == "source_file" {
-            return Some(cur);
-        }
-        cur = p;
-    }
+fn top_level<'a>(root: TsNode<'a>, n: TsNode<'a>) -> Option<TsNode<'a>> {
+    let found = root.child_with_descendant(n)?;
+    (root.kind() == "source_file" && root.id() != n.id()).then_some(found)
 }
 
 /// The end byte of the nearest scope that holds `n`.

@@ -334,6 +334,11 @@ fn join_posix(dir: &str, rel: &str) -> String {
 }
 
 /// Removes comments and trailing commas from JSONC text.
+/// Reads a config file with comments and trailing commas.
+pub(crate) fn parse_jsonc(text: &str) -> Option<serde_json::Value> {
+    serde_json::from_str(&strip_jsonc(text.trim_start_matches('\u{feff}'))).ok()
+}
+
 fn strip_jsonc(text: &str) -> String {
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());

@@ -196,9 +196,12 @@ fn is_word(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
-fn grammar_of(path: &str) -> Option<(Language, bool)> {
+fn grammar_of(path: &str, source: &str) -> Option<(Language, bool)> {
     match sieve_core::lang::lang_for_path(Path::new(path)) {
         Some(lang) => match lang.grammar {
+            "typescript" if crate::extract::is_js_with_jsx(path, source) => {
+                Some((crate::comments::depth_language("tsx")?, false))
+            }
             "typescript" | "tsx" | "python" => {
                 Some((crate::comments::depth_language(lang.grammar)?, false))
             }
@@ -402,7 +405,7 @@ fn classify(
 }
 
 pub fn code_use_lines(path: &str, source: &str, name: &str, lines: &[u32]) -> Option<Vec<u32>> {
-    let (language, is_rust) = grammar_of(path)?;
+    let (language, is_rust) = grammar_of(path, source)?;
     let mut parser = Parser::new();
     parser.set_language(&language).ok()?;
     let tree = parser.parse(source, None)?;
@@ -648,7 +651,7 @@ mod tests {
 
     #[test]
     fn tsx_tags_stay_and_attributes_go() {
-        for path in ["a.tsx", "a.jsx"] {
+        for path in ["a.tsx", "a.jsx", "a.js"] {
             assert_eq!(
                 used(path, "const a = <Button />;\n", "Button"),
                 [1],

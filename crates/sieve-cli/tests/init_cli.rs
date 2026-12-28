@@ -1319,18 +1319,18 @@ fn assert_no_statusline(settings: &serde_json::Value, label: &str) {
     }
 }
 
-/// Asserts that `settings` holds Sieve's own statusline under both keys.
+/// Asserts that `settings` holds Sieve's own `statusLine`, and no
+/// `subagentStatusLine`.
 fn assert_has_statusline(settings: &serde_json::Value, label: &str) {
-    for key in ["statusLine", "subagentStatusLine"] {
-        assert_eq!(
-            settings[key]["command"], "sieve statusline",
-            "{label}: settings.json must hold Sieve's {key}, got: {settings}"
-        );
-    }
+    assert_eq!(
+        settings["statusLine"]["command"], "sieve statusline",
+        "{label}: settings.json must hold Sieve's statusLine, got: {settings}"
+    );
+    assert!(settings.get("subagentStatusLine").is_none(), "{label}");
 }
 
 /// The `--no-statusline` flag writes no statusline key. The control
-/// run without the flag writes both keys, so the assertion cannot pass on
+/// run without the flag writes `statusLine`, so the assertion cannot pass on
 /// an empty file.
 #[test]
 fn test_p4_11_no_statusline_flag_writes_no_statusline_key() {
@@ -1481,8 +1481,8 @@ fn init_claude_over_seed(seed: &str) -> (serde_json::Value, String, TempDir, Tem
 }
 
 /// A foreign `statusLine.command` is kept as-is and a warning
-/// prints. The absent `subagentStatusLine` is still set to Sieve's own,
-/// because each key is merged on its own.
+/// prints. `init` does not add `subagentStatusLine`, a setting that Claude
+/// Code removed in 2.1.323.
 #[test]
 fn test_p4_06_foreign_statusline_is_kept_with_a_warning() {
     let (settings, stderr, _project, _home) =
@@ -1491,18 +1491,70 @@ fn test_p4_06_foreign_statusline_is_kept_with_a_warning() {
         settings["statusLine"]["command"], "foo",
         "the foreign statusLine must survive, got: {settings}"
     );
-    assert_eq!(
-        settings["subagentStatusLine"]["command"], "sieve statusline",
-        "the absent subagentStatusLine must be set, got: {settings}"
+    assert!(
+        settings.get("subagentStatusLine").is_none(),
+        "init must not add subagentStatusLine, got: {settings}"
     );
     assert!(
         stderr.contains("⚠ Existing statusLine left untouched"),
         "the foreign statusLine must print a warning:\n{stderr}"
     );
     assert!(
-        !stderr.contains("subagentStatusLine left untouched"),
-        "no subagentStatusLine warning may print when the key was absent:\n{stderr}"
+        !stderr.contains("subagentStatusLine"),
+        "no line may name subagentStatusLine:\n{stderr}"
     );
+}
+
+/// The `subagentStatusLine` block that Sieve 0.2.13 and older wrote.
+const OLD_SUBAGENT: &str =
+    r#"{"zeta":1,"subagentStatusLine":{"type":"command","command":"sieve statusline"},"alpha":2}"#;
+
+/// `init` removes the `subagentStatusLine` that an older Sieve wrote. The
+/// other keys keep their place, and a second `init` changes nothing.
+#[test]
+fn test_init_removes_its_own_old_subagent_statusline() {
+    for flag in [None, Some("--no-statusline")] {
+        let project = TempDir::new("old-subagent-project");
+        let home = TempDir::new("old-subagent-home");
+        let path = project.path.join(".claude").join("settings.json");
+        fs::create_dir_all(project.path.join(".claude")).expect("mkdir .claude");
+        fs::write(&path, OLD_SUBAGENT).expect("seed settings.json");
+        let mut args = vec!["--agents", "claude"];
+        args.extend(flag);
+        run_init_in(&project.path, &home.path, &args);
+        let first = fs::read_to_string(&path).expect("read settings.json");
+        assert!(!first.contains("subagentStatusLine"), "{flag:?}:\n{first}");
+        assert_eq!(top_keys(&first)[..2], ["zeta", "alpha"], "{flag:?}");
+        run_init_in(&project.path, &home.path, &args);
+        let second = fs::read_to_string(&path).expect("read settings.json again");
+        assert_eq!(first, second, "{flag:?}: a second init must change nothing");
+    }
+}
+
+/// A `subagentStatusLine` of the user stays as it is, with no warning,
+/// because Sieve no longer wants the key.
+#[test]
+fn test_init_keeps_a_foreign_subagent_statusline() {
+    for value in [r#"{"type":"command","command":"foo"}"#, "\"mine\"", "null"] {
+        let want: serde_json::Value = serde_json::from_str(value).expect("json");
+        let (settings, stderr, _project, _home) =
+            init_claude_over_seed(&format!(r#"{{"subagentStatusLine":{value}}}"#));
+        assert_eq!(settings.get("subagentStatusLine"), Some(&want));
+        assert!(!stderr.contains("subagentStatusLine"), "{stderr}");
+    }
+}
+
+/// `uninstall` still removes the key that an older Sieve wrote.
+#[test]
+fn test_uninstall_removes_an_old_subagent_statusline() {
+    let project = TempDir::new("old-subagent-uninstall-project");
+    let home = TempDir::new("old-subagent-uninstall-home");
+    let path = project.path.join(".claude").join("settings.json");
+    fs::create_dir_all(project.path.join(".claude")).expect("mkdir .claude");
+    fs::write(&path, OLD_SUBAGENT).expect("seed settings.json");
+    run_sieve_product(&project.path, &home.path, &["uninstall", "-y"]);
+    let text = fs::read_to_string(&path).expect("read settings.json");
+    assert_eq!(top_keys(&text), ["zeta", "alpha"], "{text}");
 }
 
 /// One of Sieve's own Claude hook blocks, in the `sieve hook <sub>`
@@ -1963,7 +2015,6 @@ fn test_p4_49_settings_merge_keeps_user_keys_and_values() {
             "alpha",
             "empty",
             "statusLine",
-            "subagentStatusLine",
             "footerLinksRegexes",
         ],
     );

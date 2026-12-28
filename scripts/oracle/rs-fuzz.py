@@ -7,8 +7,10 @@ Each method of a random program gives its own line number. The script compiles
 the program, drops each call that rustc refuses, and runs the rest. So the run
 says which function each call reached. Then it reads the links of Sieve
 (`cargo build --release -p sieve-parse --example rust_sites`).
-It reads them three times: with the other crates inside the repo, without
-them, and with them in a registry folder, as Cargo keeps a dependency.
+It reads them five times: with the other crates inside the repo, without
+them, with them in a registry folder, as Cargo keeps a dependency, with no
+Cargo.toml, and with no Cargo.toml and some `impl` blocks out of sight, as if
+they stand in another file.
 Prints: the calls that ran, the exact links (right, wrong), the guesses, and
 the first wrong cases. Exit 1 on a wrong exact link.
 
@@ -308,6 +310,25 @@ def check(work):
     return r.returncode == 0, bad
 
 
+def hide(src, rng):
+    """Takes out some `impl` blocks that can stand in another file: each one
+    with no private method."""
+    out, i = src[:], 0
+    while i < len(src):
+        m = re.match(r"( {4}| {8})(#\[cfg\([^\]]*\] )?impl\b(.*)", src[i])
+        end = i
+        if m and not src[i].rstrip().endswith("}"):
+            while src[end] != m[1] + "}":
+                end += 1
+        if m:
+            block = "\n".join(src[i:end + 1])
+            private = " for " not in m[3].split("{")[0] and re.search(r"(?<!pub )\bfn ", block)
+            if not private and rng.random() < 0.4:
+                out[i:end + 1] = [""] * (end + 1 - i)
+        i = end + 1
+    return out
+
+
 def main():
     tool, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
@@ -364,10 +385,17 @@ def main():
     # First both crates in one repo. Then the app alone, so `ext` is unknown
     # code. The app gets its own repo last, because that hides it in the first.
     # Last the app with a registry folder that holds `ext` and `deep`.
-    for mode, root, prefix in (("both", work, "app/"), ("app", app, ""), ("registry", app, "")):
+    # Then the source of the app with no manifest.
+    alone, split = os.path.join(work, "alone"), os.path.join(work, "split")
+    main_rs = open(os.path.join(app, "src", "main.rs")).read().split("\n")
+    for root, text in ((alone, main_rs), (split, hide(main_rs, random.Random(seed)))):
+        os.makedirs(os.path.join(root, "src"), exist_ok=True)
+        open(os.path.join(root, "src", "main.rs"), "w").write("\n".join(text))
+    for mode, root, prefix in (("both", work, "app/"), ("app", app, ""), ("registry", app, ""), ("alone", alone, ""), ("split", split, "")):
         subprocess.run(["git", "init", "-q", root])
         crates = ["app/", "ext/", "deep/"] if mode == "both" else [""]
-        subprocess.run(["git", "-C", root, "add"] + [c + f for c in crates for f in ("src", "Cargo.toml")])
+        names = ("src",) if mode in ("alone", "split") else ("src", "Cargo.toml")
+        subprocess.run(["git", "-C", root, "add"] + [c + f for c in crates for f in names])
         env = dict(os.environ, CARGO_HOME=os.path.join(work, "home"))
         if mode == "registry":
             crates_io = 'source = "registry+https://github.com/rust-lang/crates.io-index"'

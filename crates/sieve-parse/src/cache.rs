@@ -17,7 +17,7 @@ use crate::extract::RawEdge;
 
 /// The version this build writes and expects to read back. Version 30
 /// added the comment bag to each file entry.
-pub const CACHE_VERSION: u32 = 31;
+pub const CACHE_VERSION: u32 = 32;
 
 /// The most recent extract cache files Sieve keeps per context directory.
 const KEPT_CACHES: usize = 2;

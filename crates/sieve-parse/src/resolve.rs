@@ -1,6 +1,7 @@
 //! Edge resolution: turns raw edges into real graph edges. Each rule
 //! follows the TypeScript and Python edge rules.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
@@ -17,6 +18,7 @@ use crate::py_tree::{Outcome as PyOutcome, PyIndex};
 use crate::rust_crates::CrateSource;
 use crate::rust_link::{Found, RustCalls};
 use crate::rust_tree::RustPackage;
+use crate::ts_modules::TsModules;
 
 /// Known source extensions `resolveImport` probes, in probe order.
 const EXTS: [&str; 9] = [
@@ -92,10 +94,18 @@ struct Indexes<'a> {
     reexports: HashMap<&'a str, Vec<(&'a ReExport, Option<String>)>>,
     /// A TS or JS file to the export names that mint no function node
     /// (`Local` records).
-    local_exports: HashMap<&'a str, HashSet<&'a str>>,
+    local_exports: HashMap<&'a str, HashMap<&'a str, LocalExport<'a>>>,
+    /// The module facts for an import that is not relative.
+    ts: Option<&'a TsModules>,
     /// Ids of TS and JS getters and setters. A value reference to one reads
     /// a property and never passes a function.
     accessors: HashSet<&'a str>,
+    /// Ids of the components that a wrapper or another name gives.
+    wrapped: HashSet<&'a str>,
+    /// The result of each walk that [`find_export`] made.
+    walks: RefCell<HashMap<(String, String, bool), Lookup>>,
+    /// The result of each search that [`import_file`] made.
+    modules: RefCell<HashMap<(String, String), Option<String>>>,
 }
 
 /// Resolves every raw edge into a real graph edge. Drops a raw edge that resolution cannot place. Equivalent
@@ -114,20 +124,34 @@ pub fn resolve_edges_with_go_modules(
     raw: &[RawEdge],
     go_modules: &[GoModule],
 ) -> Vec<Edge> {
-    resolve_edges_with_context(nodes, raw, go_modules, &[], None)
+    let ts = TsModules::default();
+    resolve_edges_with_context(nodes, raw, go_modules, &[], None, &ts)
 }
 
 /// Resolves every raw edge like [`resolve_edges_with_go_modules`], and also
 /// follows the module tree of `rust_packages` for exact Rust call links.
-/// `crates` gives the sources of the crates that are not in the repo.
+/// `crates` gives the sources of the crates that are not in the repo. `ts`
+/// gives the repo file of a TS or JS import that is not relative.
 pub fn resolve_edges_with_context(
     nodes: &[Node],
     raw: &[RawEdge],
     go_modules: &[GoModule],
     rust_packages: &[RustPackage],
     crates: Option<&CrateSource>,
+    ts: &TsModules,
 ) -> Vec<Edge> {
-    let mut idx = build_indexes(nodes, raw);
+    crate::deep::with_stack(|| link(nodes, raw, go_modules, rust_packages, crates, ts))
+}
+
+fn link(
+    nodes: &[Node],
+    raw: &[RawEdge],
+    go_modules: &[GoModule],
+    rust_packages: &[RustPackage],
+    crates: Option<&CrateSource>,
+    ts: &TsModules,
+) -> Vec<Edge> {
+    let mut idx = build_indexes(nodes, raw, Some(ts));
     idx.rust = RustCalls::build(raw, rust_packages, crates);
     idx.py = PyIndex::build(nodes, raw);
     idx.go = GoIndex::build(raw, go_modules);
@@ -156,7 +180,11 @@ pub fn resolve_edges_with_context(
 }
 
 /// Builds the three name indexes and the `classParents` map.
-fn build_indexes<'a>(nodes: &'a [Node], raw: &'a [RawEdge]) -> Indexes<'a> {
+fn build_indexes<'a>(
+    nodes: &'a [Node],
+    raw: &'a [RawEdge],
+    ts: Option<&'a TsModules>,
+) -> Indexes<'a> {
     let node_ids: HashSet<&str> = nodes.iter().map(|n| n.id.as_str()).collect();
     let callable_ids: HashSet<&str> = nodes
         .iter()
@@ -285,21 +313,36 @@ fn build_indexes<'a>(nodes: &'a [Node], raw: &'a [RawEdge]) -> Indexes<'a> {
         .collect();
 
     let mut reexports: HashMap<&str, Vec<(&ReExport, Option<String>)>> = HashMap::new();
-    let mut local_exports: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut local_exports: HashMap<&str, HashMap<&str, LocalExport>> = HashMap::new();
     for edge in raw.iter().filter(|e| e.relation == Relation::Imports) {
         match &edge.reexport {
-            Some(ReExport::Local { export }) => {
+            Some(ReExport::Local {
+                export,
+                local,
+                imported,
+            }) => {
+                let from = edge.specifier.as_deref();
+                // The rename plan has no module facts. It takes each such
+                // export as unknown, so its rules do not change.
+                let found = match (local, imported) {
+                    _ if ts.is_none() => LocalExport::Unknown,
+                    (Some(name), _) => LocalExport::Name(name),
+                    (None, Some(imported)) => LocalExport::Import(
+                        from.and_then(|spec| module_file(&node_ids, ts, &edge.file, spec)),
+                        imported,
+                    ),
+                    _ => LocalExport::Unknown,
+                };
                 local_exports
                     .entry(edge.file.as_str())
                     .or_default()
-                    .insert(export.as_str());
+                    .insert(export.as_str(), found);
             }
             Some(record) => {
                 let target = edge
                     .specifier
                     .as_deref()
-                    .map(|spec| resolve_import(&node_ids, &edge.file, spec))
-                    .filter(|id| node_ids.contains(id.as_str()));
+                    .and_then(|spec| module_file(&node_ids, ts, &edge.file, spec));
                 reexports
                     .entry(edge.file.as_str())
                     .or_default()
@@ -315,12 +358,22 @@ fn build_indexes<'a>(nodes: &'a [Node], raw: &'a [RawEdge]) -> Indexes<'a> {
         .map(|n| n.id.as_str())
         .collect();
 
+    let wrapped: HashSet<&str> = nodes
+        .iter()
+        .filter(|n| is_wrapped_component(n))
+        .map(|n| n.id.as_str())
+        .collect();
+
     Indexes {
         accessors,
+        wrapped,
+        walks: RefCell::default(),
+        modules: RefCell::default(),
         direct_exports,
         default_exports,
         reexports,
         local_exports,
+        ts,
         node_ids,
         callable_ids,
         global_name,
@@ -495,6 +548,9 @@ fn resolve_calls(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
     if let Some(PyRec::Ref(inner)) = &raw.py {
         return resolve_py_ref(raw, inner.as_deref(), idx);
     }
+    if raw.by_value && raw.kinds.is_some() {
+        return resolve_jsx(raw, idx);
+    }
     let name = raw.name.as_deref()?;
     if let Some(specifier) = raw.specifier.as_deref() {
         if is_node_builtin(specifier) {
@@ -503,7 +559,7 @@ fn resolve_calls(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
         if raw.ns_export {
             // `r.fn()` on a named import: only a `export * as r` namespace
             // gives an exact edge. Any other result keeps the old path.
-            if let Some(target) = ns_export_target(raw, name, specifier, idx) {
+            if let Some(target) = ns_export_target(raw, name, specifier, &[Kind::Function], idx) {
                 return Some(Edge {
                     source: raw.source.clone(),
                     target,
@@ -513,7 +569,7 @@ fn resolve_calls(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
             }
         } else {
             let export = raw.import_name.as_deref().unwrap_or(name);
-            match exact_import_target(raw, export, specifier, idx) {
+            match exact_import_target(raw, export, specifier, &[Kind::Function], idx) {
                 ImportTarget::One(target) => {
                     return Some(Edge {
                         source: raw.source.clone(),
@@ -667,6 +723,11 @@ fn resolve_calls(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
         {
             confidence = Confidence::Inferred;
         }
+        // Code renders such a component and never calls it, so `Error(..)` or
+        // `@Column()` has another target.
+        if confidence == Confidence::Inferred && idx.wrapped.contains(target.as_str()) {
+            return None;
+        }
         return Some(Edge {
             source: raw.source.clone(),
             target,
@@ -699,13 +760,129 @@ fn resolve_calls(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
     None
 }
 
-/// What a relative import specifier gives for one export name.
+/// Reports whether `node` is a component that a wrapper or another name gives
+/// (`const Row = styled.tr`, `const Row = Base.Row`), and not a function that
+/// the code itself writes. The signature shows it.
+fn is_wrapped_component(node: &Node) -> bool {
+    let value = node
+        .signature
+        .as_deref()
+        .and_then(|s| s.strip_prefix(node.name.as_str()))
+        .and_then(|s| s.strip_prefix(" = "));
+    node.kind == Kind::Function
+        && node.name.starts_with(|c: char| c.is_uppercase())
+        && value.is_some_and(|v| {
+            v.starts_with(|c: char| c.is_alphabetic())
+                && !["async", "function"].iter().any(|w| v.starts_with(w))
+        })
+        && sieve_core::lang::lang_for_path(std::path::Path::new(&node.path))
+            .is_some_and(|l| matches!(l.grammar, "typescript" | "tsx"))
+}
+
+/// Resolves a JSX tag. Only a proof gives a link: a local declaration, the
+/// one export that an import names, or the one top-level declaration of the
+/// file.
+fn resolve_jsx(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
+    let kinds = raw.kinds.as_deref()?;
+    let target = match (&raw.target_id, raw.specifier.as_deref()) {
+        (Some(id), _) => idx.node_ids.contains(id.as_str()).then(|| id.clone())?,
+        (None, Some(specifier)) => {
+            let name = raw.name.as_deref()?;
+            if raw.ns_export {
+                ns_export_target(raw, name, specifier, kinds, idx)?
+            } else {
+                let export = raw.import_name.as_deref().unwrap_or(name);
+                match exact_import_target(raw, export, specifier, kinds, idx) {
+                    ImportTarget::One(id) => id,
+                    _ => return None,
+                }
+            }
+        }
+        (None, None) => match top_level(idx, &raw.file, raw.name.as_deref()?, kinds)[..] {
+            [one] => one.id.clone(),
+            _ => return None,
+        },
+    };
+    Some(Edge {
+        source: raw.source.clone(),
+        target,
+        relation: Relation::Calls,
+        confidence: Confidence::Extracted,
+    })
+}
+
+/// The top-level declarations of `name` in `file`, of the given kinds.
+fn top_level<'a>(idx: &Indexes<'a>, file: &str, name: &str, kinds: &[Kind]) -> Vec<NodeRef<'a>> {
+    let found = idx
+        .per_file_name
+        .get(file)
+        .and_then(|names| names.get(name));
+    let is_top = |n: &&NodeRef| {
+        let scope = n.id.strip_prefix(file).and_then(|s| s.strip_prefix('#'));
+        let rest = scope.and_then(|s| s.strip_prefix(name));
+        rest.is_some_and(|r| r.is_empty() || r.starts_with('~')) && kinds.contains(&n.kind)
+    };
+    found
+        .into_iter()
+        .flatten()
+        .filter(is_top)
+        .copied()
+        .collect()
+}
+
+/// A name that a file exports with no function of that name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LocalExport<'a> {
+    /// The export gives this top-level name of the file.
+    Name(&'a str),
+    /// The export passes on an import: its file, and the name in it.
+    Import(Option<String>, &'a str),
+    /// A value that no declaration here names.
+    Unknown,
+}
+
+/// The repo file that `specifier` names from the file `from`.
+fn module_file(
+    node_ids: &HashSet<&str>,
+    ts: Option<&TsModules>,
+    from: &str,
+    specifier: &str,
+) -> Option<String> {
+    if specifier.starts_with('.') {
+        let id = resolve_import(node_ids, from, specifier);
+        return node_ids.contains(id.as_str()).then_some(id);
+    }
+    ts?.resolve(from, specifier, &|path| probe_file(node_ids, path))
+}
+
+/// Runs [`module_file`] one time for each folder and package name.
+fn import_file(idx: &Indexes, from: &str, specifier: &str) -> Option<String> {
+    if specifier.starts_with('.') {
+        return module_file(&idx.node_ids, idx.ts, from, specifier);
+    }
+    let folder = from.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let key = (folder.to_string(), specifier.to_string());
+    if let Some(found) = idx.modules.borrow().get(&key) {
+        return found.clone();
+    }
+    let found = module_file(&idx.node_ids, idx.ts, from, specifier);
+    idx.modules.borrow_mut().insert(key, found.clone());
+    found
+}
+
+/// The repo file at `path`, which can lack its extension or name a folder.
+pub(crate) fn probe_file(node_ids: &HashSet<&str>, path: &str) -> Option<String> {
+    let id = resolve_import(node_ids, "", &format!("./{path}"));
+    node_ids.contains(id.as_str()).then_some(id)
+}
+
+/// What an import specifier gives for one export name.
 enum ImportTarget {
     /// Exactly one exported function: the call is exact.
     One(String),
     /// The specifier names a repo file with no matching export.
     Zero,
-    /// Anything else: not relative, no repo file, or two or more matches.
+    /// Anything else: no repo file, or two or more matches.
     Other,
 }
 
@@ -740,9 +917,30 @@ struct Walk {
     lookups: u32,
 }
 
+/// Runs [`lookup`] one time for each name of a file. A large `export *` file
+/// gives the same walk to each use of its names.
+fn find_export(idx: &Indexes, file: &str, export: &str, kinds: &[Kind]) -> Lookup {
+    let classes = kinds.contains(&Kind::Class);
+    let key = (file.to_string(), export.to_string(), classes);
+    if let Some(found) = idx.walks.borrow().get(&key) {
+        return found.clone();
+    }
+    let found = lookup(idx, file, export, kinds, 0, &mut Walk::default());
+    idx.walks.borrow_mut().insert(key, found.clone());
+    found
+}
+
 /// Finds the export `export` (the string `default` means the default export)
 /// of the repo file `file`: its own function, else a re-export record.
-fn lookup(idx: &Indexes, file: &str, export: &str, depth: u32, walk: &mut Walk) -> Lookup {
+/// `kinds` are the kinds that count.
+fn lookup(
+    idx: &Indexes,
+    file: &str,
+    export: &str,
+    kinds: &[Kind],
+    depth: u32,
+    walk: &mut Walk,
+) -> Lookup {
     walk.lookups += 1;
     if depth > MAX_WALK_DEPTH || walk.lookups > MAX_WALK_LOOKUPS {
         return Lookup::Stop;
@@ -754,7 +952,7 @@ fn lookup(idx: &Indexes, file: &str, export: &str, depth: u32, walk: &mut Walk) 
     let empty = HashMap::new();
     let names = idx.per_file_name.get(file).unwrap_or(&empty);
     let is_target = |n: &&NodeRef| {
-        n.kind == Kind::Function
+        kinds.contains(&n.kind)
             && if export == "default" {
                 idx.default_exports.contains(n.id.as_str())
             } else {
@@ -776,15 +974,30 @@ fn lookup(idx: &Indexes, file: &str, export: &str, depth: u32, walk: &mut Walk) 
     }
     // A local non-function export of the name beats every star below it,
     // and a parent star must not pick another star over it.
-    let local = idx
-        .local_exports
-        .get(file)
-        .is_some_and(|set| set.contains(export));
+    let local = idx.local_exports.get(file).and_then(|m| m.get(export));
+    match local {
+        Some(LocalExport::Name(name)) => {
+            return match top_level(idx, file, name, kinds)[..] {
+                [] => Lookup::Stop,
+                [one] => Lookup::One(one.id.clone()),
+                _ => Lookup::Many,
+            }
+        }
+        Some(LocalExport::Import(Some(target), "*")) => return Lookup::Ns(target.clone()),
+        Some(LocalExport::Import(Some(target), name)) => {
+            return match lookup(idx, target, name, kinds, depth + 1, walk) {
+                Lookup::Zero => Lookup::Stop,
+                found => found,
+            }
+        }
+        Some(_) => return Lookup::Stop,
+        None => {}
+    }
     let exported_node = names.get(export).is_some_and(|v| {
         v.iter()
-            .any(|n| n.kind != Kind::Function && idx.direct_exports.contains(n.id.as_str()))
+            .any(|n| !kinds.contains(&n.kind) && idx.direct_exports.contains(n.id.as_str()))
     });
-    if local || exported_node {
+    if exported_node {
         return Lookup::Stop;
     }
     let records = idx.reexports.get(file).map(Vec::as_slice).unwrap_or(&[]);
@@ -799,7 +1012,7 @@ fn lookup(idx: &Indexes, file: &str, export: &str, depth: u32, walk: &mut Walk) 
                 };
                 // The explicit export claims the name, so an absent name
                 // in the target must not let a star win.
-                return match lookup(idx, target, imported, depth + 1, walk) {
+                return match lookup(idx, target, imported, kinds, depth + 1, walk) {
                     Lookup::Zero => Lookup::Stop,
                     found => found,
                 };
@@ -826,7 +1039,7 @@ fn lookup(idx: &Indexes, file: &str, export: &str, depth: u32, walk: &mut Walk) 
             unknown = true;
             continue;
         };
-        match lookup(idx, target, export, depth + 1, walk) {
+        match lookup(idx, target, export, kinds, depth + 1, walk) {
             Lookup::Stop => return Lookup::Stop,
             Lookup::Zero => {}
             hit => {
@@ -854,13 +1067,14 @@ impl<'a> ExportIndex<'a> {
     /// Builds the indexes over `nodes` and `raw`.
     pub(crate) fn new(nodes: &'a [Node], raw: &'a [RawEdge]) -> Self {
         Self {
-            idx: build_indexes(nodes, raw),
+            idx: build_indexes(nodes, raw, None),
         }
     }
 
     /// Finds the export `export` of the repo file `file`, through any barrel.
     pub(crate) fn lookup(&self, file: &str, export: &str) -> Lookup {
-        lookup(&self.idx, file, export, 0, &mut Walk::default())
+        let kinds = [Kind::Function];
+        lookup(&self.idx, file, export, &kinds, 0, &mut Walk::default())
     }
 
     /// The repo file id that the relative `specifier` names from `from_path`,
@@ -875,24 +1089,33 @@ impl<'a> ExportIndex<'a> {
 }
 
 /// The exported function `export` (the string `default` means the default
-/// export) that a relative `specifier` names, through any barrel. Only a
+/// export) that the `specifier` names, through any barrel. Only a
 /// single match is exact; the caller keeps the name-matched path for `Other`.
 fn exact_import_target(
     raw: &RawEdge,
     export: &str,
     specifier: &str,
+    kinds: &[Kind],
     idx: &Indexes,
 ) -> ImportTarget {
-    if !specifier.starts_with('.') {
+    let Some(file_id) = import_file(idx, &raw.file, specifier) else {
         return ImportTarget::Other;
-    }
-    let file_id = resolve_import(&idx.node_ids, &raw.file, specifier);
-    if !idx.node_ids.contains(file_id.as_str()) {
-        return ImportTarget::Other;
-    }
-    match lookup(idx, &file_id, export, 0, &mut Walk::default()) {
+    };
+    match find_export(idx, &file_id, export, kinds) {
         Lookup::One(id) => ImportTarget::One(id),
         Lookup::Many => ImportTarget::Other,
+        // `export default trace(..)(run)`: the value can still be `run`, so
+        // the name can give a guess.
+        Lookup::Stop
+            if !specifier.starts_with('.')
+                && export == "default"
+                && idx
+                    .local_exports
+                    .get(file_id.as_str())
+                    .is_some_and(|m| m.get(export) == Some(&LocalExport::Unknown)) =>
+        {
+            ImportTarget::Other
+        }
         Lookup::Ns(_) | Lookup::Zero | Lookup::Stop => ImportTarget::Zero,
     }
 }
@@ -901,19 +1124,19 @@ fn exact_import_target(
 /// import of a `export * as r` namespace. The first lookup must give the
 /// namespace. The second lookup starts with a fresh depth and a fresh
 /// `seen`.
-fn ns_export_target(raw: &RawEdge, name: &str, specifier: &str, idx: &Indexes) -> Option<String> {
-    if !specifier.starts_with('.') {
-        return None;
-    }
-    let barrel = resolve_import(&idx.node_ids, &raw.file, specifier);
-    if !idx.node_ids.contains(barrel.as_str()) {
-        return None;
-    }
+fn ns_export_target(
+    raw: &RawEdge,
+    name: &str,
+    specifier: &str,
+    kinds: &[Kind],
+    idx: &Indexes,
+) -> Option<String> {
+    let barrel = import_file(idx, &raw.file, specifier)?;
     let export = raw.import_name.as_deref()?;
-    let Lookup::Ns(file) = lookup(idx, &barrel, export, 0, &mut Walk::default()) else {
+    let Lookup::Ns(file) = find_export(idx, &barrel, export, kinds) else {
         return None;
     };
-    match lookup(idx, &file, name, 0, &mut Walk::default()) {
+    match find_export(idx, &file, name, kinds) {
         Lookup::One(id) => Some(id),
         _ => None,
     }
@@ -2076,7 +2299,7 @@ mod tests {
             cs: None,
             kt: None,
         }];
-        let idx = build_indexes(&nodes, &raw);
+        let idx = build_indexes(&nodes, &raw, None);
         let hit = resolve_trait_member("a.php", "App", "label", &idx);
         assert_eq!(hit.map(|(id, _)| id), Some("a.php#Named.label".to_string()));
     }

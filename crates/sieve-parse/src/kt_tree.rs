@@ -136,9 +136,10 @@ impl KtFile {
 
     /// The record of one call node. `receiver` is the receiver text that the
     /// callee reader found: `this`, `super`, one identifier or nothing.
-    pub fn call_rec(
+    pub fn call_rec<'a>(
         &self,
-        node: TsNode,
+        root: TsNode<'a>,
+        node: TsNode<'a>,
         name: &str,
         receiver: Option<&str>,
         source: &str,
@@ -163,10 +164,9 @@ impl KtFile {
         // The class bodies the walk has left, and whether the first one was
         // left from an init block or a property initializer.
         let (mut crossed, mut init_ctx, mut fun_seen) = (0, false, false);
-        let mut up = node.parent();
-        while let Some(a) = up {
-            // `parent` walks down from the root, so call it once per node.
-            let next = a.parent();
+        let above = crate::deep::above(root, node);
+        for (i, &a) in above.iter().enumerate() {
+            let rest = &above[i + 1..];
             if stop.is_none() {
                 stop = self.binder_stop(a, name, src);
             }
@@ -184,7 +184,7 @@ impl KtFile {
                     inner = Some((a, crossed == 0 || own));
                 }
             }
-            if next.is_some() {
+            if !rest.is_empty() {
                 outer = Some(a);
             }
             if matches!(a.kind(), "class_body" | "enum_class_body")
@@ -201,10 +201,9 @@ impl KtFile {
             ) {
                 fun_seen = true;
             }
-            if let Some(s) = self.cached_scope(a, src) {
+            if let Some(s) = self.cached_scope(a, rest, src) {
                 ctx.push(s);
             }
-            up = next;
         }
         let rty = match (recv.as_deref(), inner) {
             (Some(_), Some(_)) if hits > 1 => Some(KtRty::Stop("two_binders".to_string())),
@@ -214,7 +213,7 @@ impl KtFile {
         };
         // A binder named like the `New` type may shadow the constructor.
         let rty = match rty {
-            Some(KtRty::New { ty }) if self.binder_in_chain(node, &ty, src) => {
+            Some(KtRty::New { ty }) if self.binder_in_chain(&above, &ty, src) => {
                 Some(KtRty::Stop("new_shadowed".to_string()))
             }
             other => other,
@@ -524,18 +523,18 @@ impl KtFile {
         });
     }
 
-    /// The scope of a node, read once per node.
-    fn cached_scope(&self, a: TsNode, src: &[u8]) -> Option<KtScope> {
+    /// The scope of a node, read once per node. `rest` holds the nodes above.
+    fn cached_scope(&self, a: TsNode, rest: &[TsNode], src: &[u8]) -> Option<KtScope> {
         if let Some(hit) = self.scopes.borrow().get(&a.id()) {
             return hit.clone();
         }
-        let scope = self.scope_of(a, src);
+        let scope = self.scope_of(a, rest, src);
         self.scopes.borrow_mut().insert(a.id(), scope.clone());
         scope
     }
 
     /// The scope that a node adds around the calls below it.
-    fn scope_of(&self, a: TsNode, src: &[u8]) -> Option<KtScope> {
+    fn scope_of(&self, a: TsNode, rest: &[TsNode], src: &[u8]) -> Option<KtScope> {
         if let Some(&idx) = self.bodies.get(&a.id()) {
             return Some(KtScope::Body { idx });
         }
@@ -578,12 +577,7 @@ impl KtFile {
             }),
             "lambda_literal" => {
                 let (call, recv) = lambda_call(a, src);
-                let mut bound = false;
-                let mut up = a.parent();
-                while let Some(p) = up.filter(|_| !call.is_empty() && !recv && !bound) {
-                    bound = self.binder_stop(p, &call, src).is_some();
-                    up = p.parent();
-                }
+                let bound = !call.is_empty() && !recv && self.binder_in_chain(rest, &call, src);
                 Some(KtScope::Lambda { call, recv, bound })
             }
             _ => None,
@@ -602,16 +596,11 @@ impl KtFile {
             .map(|(_, reason)| (*reason).to_string())
     }
 
-    /// Whether a scope around the node `n` has a binder named `name`.
-    fn binder_in_chain(&self, n: TsNode, name: &str, src: &[u8]) -> bool {
-        let mut up = n.parent();
-        while let Some(a) = up {
-            if self.binder_stop(a, name, src).is_some() {
-                return true;
-            }
-            up = a.parent();
-        }
-        false
+    /// Whether one of the scopes `above` has a binder named `name`.
+    fn binder_in_chain(&self, above: &[TsNode], name: &str, src: &[u8]) -> bool {
+        above
+            .iter()
+            .any(|&a| self.binder_stop(a, name, src).is_some())
     }
 
     /// The count of binders named `name` that the scope node `a` brings.

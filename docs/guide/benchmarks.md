@@ -130,6 +130,29 @@ where Sieve finds no link. The 32 wrong guesses on tokei name the right trait
 method, but point at its declaration and not at its body. Code outside tests is
 harder: 81.5% of those calls are exact on just, and 94.1% on ripgrep.
 
+### React components
+
+`scripts/oracle/ts-jsx.mjs` asks the TypeScript compiler for the target of each
+JSX tag and each call. `scripts/oracle/jsx-compare.py` compares the exact links
+with it. The repos are ant-design, bulletproof-react, chakra-ui, documenso,
+excalidraw, mantine, outline, react-redux-realworld-example-app, refine,
+taxonomy, twenty (three front-end packages) and umami.
+
+| Check | Result |
+|---|---|
+| New exact links against 0.2.13, from tags and plain calls | 91,955 |
+| Wrong | 0 |
+| Exact links of 0.2.13 that are lost | 0 |
+| Plain tags (`<Button>`) that name a component of the repo, with an exact link | 65,552 of 68,237 (96.1%) |
+| Tags with a dot (`<Row.Cell>`), with an exact link | 9,072 of 13,511 (67.1%) |
+
+Five of the repos were not seen before their first check: excalidraw, umami,
+mantine, chakra-ui and twenty. That check found 0 wrong links in each. On excalidraw, the compiler could not open one package
+before its build, so it confirmed one link only through the source condition of
+the package. The same holds for some links of chakra-ui. A tag that names a
+parameter (`({ icon: Icon }) => <Icon />`) has no fixed target, so the table
+does not count it.
+
 ### Links from the same-file name rule
 
 Before the fix, the same-file name rule gave wrong Extracted links:

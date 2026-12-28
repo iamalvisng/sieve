@@ -137,6 +137,8 @@ pub struct GenericExtractor {
     /// Each grammar loads on its first file. `None` marks a grammar that
     /// failed to load.
     loaded: std::collections::HashMap<&'static str, Option<Loaded>>,
+    /// Set by a file that nests too deep. The build reads and clears it.
+    pub(crate) too_deep: bool,
 }
 
 /// Loads the parser and the tags query of one breadth grammar. A query
@@ -165,6 +167,7 @@ impl GenericExtractor {
         }
         Ok(Self {
             loaded: std::collections::HashMap::new(),
+            too_deep: false,
         })
     }
 
@@ -193,9 +196,13 @@ impl GenericExtractor {
         let Some(mut tree) = entry.parser.parse(source, None) else {
             return (Vec::new(), Vec::new());
         };
+        if crate::deep::too_deep(tree.root_node()) {
+            self.too_deep = true;
+            return (Vec::new(), Vec::new());
+        }
         if lang_name == "rust" && tree.root_node().has_error() {
             if let Some(text) = without_raw(source) {
-                tree = entry.parser.parse(&text, None).unwrap_or(tree);
+                tree = crate::deep::parse(&mut entry.parser, &text).unwrap_or(tree);
             }
         }
 
@@ -634,19 +641,17 @@ fn def_scope<'a>(node: TsNode<'a>, _lang_name: &str) -> TsNode<'a> {
 /// Node-type-suffix walk for a grammar with no tags.scm (`ocaml`, `zig`):
 /// symbols only, no call resolution (`generic.ts` `walkExtract`, `:471-486`).
 fn walk_extract(root: TsNode, source: &str, sink: &mut DefSink) {
-    walk_extract_node(root, source, sink);
-}
-
-fn walk_extract_node(node: TsNode, source: &str, sink: &mut DefSink) {
-    if let Some(kind) = classify_kind(node.kind()) {
-        if let Some(name) = node_name(node, source) {
-            sink.mk_def(&name, kind, node);
+    crate::deep::each_node(root, |node, _| {
+        if !node.is_named() {
+            return false;
         }
-    }
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        walk_extract_node(child, source, sink);
-    }
+        if let Some(kind) = classify_kind(node.kind()) {
+            if let Some(name) = node_name(node, source) {
+                sink.mk_def(&name, kind, node);
+            }
+        }
+        true
+    });
 }
 
 /// Maps a node-type suffix to a [`Kind`], most-specific first
@@ -750,10 +755,13 @@ fn node_name(node: TsNode, source: &str) -> Option<String> {
 /// quoted (local) includes are captured (`generic.ts` `extractIncludes`,
 /// `:359-374`).
 fn extract_includes(root: TsNode, path: &str, source: &str, raw_edges: &mut Vec<RawEdge>) {
-    visit_includes(root, path, source, raw_edges);
+    crate::deep::each_node(root, |node, _| {
+        push_include(node, path, source, raw_edges);
+        true
+    });
 }
 
-fn visit_includes(node: TsNode, path: &str, source: &str, raw_edges: &mut Vec<RawEdge>) {
+fn push_include(node: TsNode, path: &str, source: &str, raw_edges: &mut Vec<RawEdge>) {
     if node.kind() == "preproc_include" {
         if let Some(path_node) = node.child_by_field_name("path") {
             if let Ok(raw) = path_node.utf8_text(source.as_bytes()) {
@@ -788,10 +796,6 @@ fn visit_includes(node: TsNode, path: &str, source: &str, raw_edges: &mut Vec<Ra
                 }
             }
         }
-    }
-    let mut inner = node.walk();
-    for child in node.named_children(&mut inner) {
-        visit_includes(child, path, source, raw_edges);
     }
 }
 

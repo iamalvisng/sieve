@@ -53,7 +53,14 @@ fn guesses(text: &str) -> usize {
         &names,
         &Default::default(),
     );
-    let edges = crate::resolve::resolve_edges_with_context(&nodes, &raw, &[], &packages, None);
+    let edges = crate::resolve::resolve_edges_with_context(
+        &nodes,
+        &raw,
+        &[],
+        &packages,
+        None,
+        &Default::default(),
+    );
     let found: Vec<_> = edges
         .iter()
         .filter(|e| e.relation == Relation::Calls && e.source.ends_with("#t"))
@@ -491,4 +498,83 @@ fn a_macro_with_no_code_in_it_gives_no_link() {
         );
         assert_eq!(guesses(&text), 0, "{body}");
     }
+}
+
+/// The calls to `f` in a file that no Cargo package holds: exact or not.
+fn alone(text: &str) -> Vec<bool> {
+    let found = run_with("", &[("a.rs", text)], "f");
+    assert!(!found.is_empty(), "the program has no call to `f`: {text}");
+    found.iter().map(|t| t == "a.rs#f").collect()
+}
+
+#[test]
+fn a_file_without_a_package_links_what_it_holds() {
+    for body in [
+        "fn t(x: S) { x.f(); }",
+        "fn t(x: &S) { x.f(); }",
+        "fn t(x: Option<S>) { x.unwrap().f(); }",
+        "fn t() { S::new().me().f(); }",
+        "fn t(x: S) { S::f(&x); }",
+        "use std::fmt; fn t(x: S) { x.f(); }",
+        "struct P { s: S } fn t(p: P) { p.s.f(); }",
+    ] {
+        assert_eq!(alone(&with_s(body)), [true], "{body}");
+    }
+    assert_eq!(alone("mod m { pub fn f() {} } fn t() { m::f(); }"), [true]);
+}
+
+#[test]
+fn a_file_without_a_package_can_miss_a_trait() {
+    // Each of these names can bring a trait with a method `f(self)`.
+    for import in [
+        "use super::*;",
+        "use crate::x::Y;",
+        "use ext::Ext;",
+        "use core::x::Y;",
+    ] {
+        let text = with_s(&format!("{import} fn t(x: S) {{ x.f(); }}"));
+        assert_eq!(alone(&text), [false], "{import}");
+    }
+    // The compiler tries `&self` first here, so no trait comes before it.
+    let text = with_s("use super::*; fn t(x: &S) { x.f(); }");
+    assert_eq!(alone(&text), [true]);
+}
+
+#[test]
+fn a_file_without_a_package_can_miss_an_impl() {
+    // Another file can hold `impl S { pub fn f(&self) }`, which comes first.
+    let own = "pub struct S; trait Tr { fn f(&self); } impl Tr for S { fn f(&self) {} }\n";
+    for body in [
+        "fn t(x: S) { x.f(); }",
+        "fn t(x: &S) { x.f(); }",
+        "fn t(x: S) { S::f(&x); }",
+    ] {
+        assert_eq!(alone(&format!("{own}{body}")), [false], "{body}");
+        assert_eq!(exact(&format!("{own}{body}")), 1, "{body}");
+    }
+    // Another file can hold the `impl` for the case that this one leaves out.
+    for own in [
+        "pub struct S; impl S { #[cfg(any())] pub fn f(&self) {} }",
+        "pub struct S; #[cfg(any())] impl S { pub fn f(&self) {} }",
+    ] {
+        for body in ["fn t(x: S) { x.f(); }", "fn t(x: S) { S::f(&x); }"] {
+            assert_eq!(alone(&format!("{own} {body}")), [false], "{own} {body}");
+            assert_eq!(exact(&format!("{own} {body}")), 1, "{own} {body}");
+        }
+    }
+    // Another file can hold the `Deref` that gives a field with this name.
+    let field = "mod m { pub struct D { s: super::S } } fn t(d: m::D) { d.s.f(); }";
+    assert_eq!(alone(&with_s(field)), [false]);
+    // Another file can hold a `clone` that gives another type.
+    let clone = "#[derive(Clone)] pub struct C; impl C { pub fn f(&self) {} }\n\
+        fn t(x: C) { x.clone().f(); }";
+    assert_eq!(alone(clone), [false]);
+    assert_eq!(exact(clone), 1);
+}
+
+#[test]
+fn a_path_from_the_crate_root_needs_a_package() {
+    let text = "mod m { pub fn f() {} } fn t() { crate::m::f(); }";
+    assert_eq!(alone(text), [false]);
+    assert_eq!(exact(text), 1);
 }

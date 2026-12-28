@@ -29,9 +29,11 @@ See [Languages](languages.md).
 
 ## Are the links exact?
 
-Only for named relative imports in TypeScript and JavaScript. On vite
-10033218, all 1,232 exact cross-file calls match the TypeScript compiler by name.
-621 calls stay Inferred.
+An answer marks each link as exact or as a guess. A link is exact only when
+Sieve proves one target. This covers TypeScript, JavaScript with JSX, Rust,
+Python, Go, Java, C# and Kotlin. [Languages](languages.md#exact-links) lists what
+each language covers, and [Benchmarks](benchmarks.md) lists the checks against
+compilers.
 
 ## How many tokens does it save?
 

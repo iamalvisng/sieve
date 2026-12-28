@@ -691,6 +691,15 @@ impl<'a> World<'a> {
         self.crates[self.scopes[m as usize].krate as usize].edition
     }
 
+    /// The edition whose prelude scope `m` sees. Without a manifest it is the
+    /// newest one, because it holds each name of the older ones.
+    fn prelude_year(&self, m: u32) -> u16 {
+        match self.edition(m) {
+            NO_EDITION => u16::MAX,
+            year => year,
+        }
+    }
+
     /// Whether code in scope `from` can name an item of scope `at`. `None`
     /// when a `pub(in path)` leaves it open.
     pub fn visible(&self, vis: Vis, at: u32, from: u32) -> Option<bool> {
@@ -1120,7 +1129,7 @@ impl<'w> Names<'w> {
             return found.filter(|d| *d != Def::NoType);
         }
         self.extern_crate(m, name).or_else(|| {
-            let hit = table().prelude(krate.edition)?.get(w.name(name))?;
+            let hit = table().prelude(w.prelude_year(m))?.get(w.name(name))?;
             Some(Def::Std(hit.0, hit.1))
         })
     }
@@ -1155,7 +1164,10 @@ impl<'w> Names<'w> {
         }
         // Before 2018 such a path starts at the crate root.
         let words = &self.w.words;
-        let clear = [words.this, words.up].contains(path.first()?);
+        let first = *path.first()?;
+        // `std` is a crate in each edition.
+        let clear = [words.this, words.up].contains(&first)
+            || (!self.w.has_crate(m) && self.w.name(first) == "std");
         if self.w.edition(m) < 2018 && !clear {
             return if self.w.is_far(m) {
                 self.old_import(m, path, types)
@@ -1368,7 +1380,7 @@ impl<'w> Names<'w> {
                 _ => break,
             }
         }
-        match table().prelude(self.w.edition(m)) {
+        match table().prelude(self.w.prelude_year(m)) {
             Some(p) => {
                 for (_, path) in p.values().filter(|x| x.0 == StdKind::Trait) {
                     self.add_std_trait(path, true, &mut out);

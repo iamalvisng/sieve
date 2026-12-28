@@ -242,15 +242,17 @@ pub(super) fn apply_inner(
 ) -> Result<ApplyReport, RenameError> {
     fs::create_dir_all(context_dir)?;
     let lock = acquire_refresh_lock(context_dir)?.ok_or(RenameError::LockBusy)?;
-    let result = apply_locked(
-        root,
-        context_dir,
-        symbol,
-        new_name,
-        in_prefix,
-        expect,
-        hooks,
-    );
+    let result = crate::deep::with_stack(|| {
+        apply_locked(
+            root,
+            context_dir,
+            symbol,
+            new_name,
+            in_prefix,
+            expect,
+            hooks,
+        )
+    });
     drop(lock);
     result
 }

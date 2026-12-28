@@ -310,13 +310,14 @@ impl JavaFile {
 
     /// Finds the scope root and the innermost clean type of `call`. A call
     /// in an anonymous or local class body gives `None`.
-    fn locate<'a>(&self, call: TsNode<'a>) -> Option<Loc<'a>> {
+    fn locate<'a>(&self, top: TsNode<'a>, call: TsNode<'a>) -> Option<Loc<'a>> {
         let mut root = None;
-        let mut cur = call.parent();
-        while let Some(p) = cur {
+        let above = crate::deep::above(top, call);
+        for (i, &p) in above.iter().enumerate() {
+            let owner = above.get(i + 1);
             match p.kind() {
                 "class_body" => {
-                    let owner = p.parent()?;
+                    let owner = owner?;
                     if matches!(owner.kind(), "object_creation_expression" | "enum_constant") {
                         return None;
                     }
@@ -331,7 +332,7 @@ impl JavaFile {
                     root = root.or(Some(p));
                 }
                 "block" => {
-                    let holder = p.parent()?;
+                    let holder = owner?;
                     if matches!(holder.kind(), "class_body" | "enum_body_declarations") {
                         root = root.or(Some(p));
                     }
@@ -342,16 +343,16 @@ impl JavaFile {
                 }
                 _ => {}
             }
-            cur = p.parent();
         }
         None
     }
 
     /// The proof record for the call node `call` of `name`, or `None` when
     /// the call has no shape the index can prove.
-    pub fn call_rec(
+    pub fn call_rec<'a>(
         &self,
-        call: TsNode,
+        top: TsNode<'a>,
+        call: TsNode<'a>,
         name: &str,
         arity: Option<u32>,
         source: &str,
@@ -360,7 +361,7 @@ impl JavaFile {
             return None;
         }
         let src = source.as_bytes();
-        let loc = self.locate(call)?;
+        let loc = self.locate(top, call)?;
         let shape = match call.kind() {
             "object_creation_expression" => self.new_shape(call, loc.root, src)?,
             "method_invocation" => match call.child_by_field_name("object") {
@@ -587,7 +588,7 @@ mod tests {
                 .child_by_field_name("name")
                 .is_some_and(|x| text(x, source.as_bytes()) == call_name);
             if n.kind() == "method_invocation" && named {
-                return f.call_rec(n, call_name, Some(0), source);
+                return f.call_rec(tree.root_node(), n, call_name, Some(0), source);
             }
             let mut c = n.walk();
             stack.extend(n.named_children(&mut c));

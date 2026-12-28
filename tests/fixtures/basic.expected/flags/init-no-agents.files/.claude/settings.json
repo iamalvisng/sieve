@@ -3,10 +3,6 @@
     "type": "command",
     "command": "sieve statusline"
   },
-  "subagentStatusLine": {
-    "type": "command",
-    "command": "sieve statusline"
-  },
   "hooks": {
     "PostToolUse": [
       {

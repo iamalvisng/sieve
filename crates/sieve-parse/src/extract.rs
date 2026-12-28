@@ -75,8 +75,9 @@ pub struct RawEdge {
     /// `import_name` holds the receiver's export name.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ns_export: bool,
-    /// A TS or JS `calls` edge only: the name is passed as a call argument,
-    /// not called. Resolution keeps it only when the proof is exact.
+    /// A TS or JS `calls` edge only: the name is passed as a call argument
+    /// or is a JSX tag, not called. Resolution keeps it only when the proof is
+    /// exact. A JSX tag also sets `kinds`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub by_value: bool,
     /// A Rust `calls` edge only: the static proof of its target. `None` for
@@ -902,7 +903,16 @@ pub enum ReExport {
     StarAs { export: String },
     /// A local export name that mints no function node (a `const`, a
     /// source-less `export { }` name, an `export default` expression).
-    Local { export: String },
+    Local {
+        export: String,
+        /// The top-level name of this file that the export gives.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        local: Option<String>,
+        /// The name in the module `specifier`, when the file only passes on
+        /// an import: an export name, `default`, or `*` for the namespace.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        imported: Option<String>,
+    },
 }
 
 /// Reports whether `value` is `false`, for `RawEdge::implicit_self`'s
@@ -981,6 +991,8 @@ pub struct Extractor {
     swift: Parser,
     r: Parser,
     kotlin: Parser,
+    /// Set by a file that nests too deep. The build reads and clears it.
+    pub(crate) too_deep: bool,
 }
 
 impl Extractor {
@@ -1015,6 +1027,7 @@ impl Extractor {
             swift,
             r,
             kotlin,
+            too_deep: false,
         })
     }
 
@@ -1028,6 +1041,8 @@ impl Extractor {
         grammar: &str,
     ) -> (Vec<Node>, Vec<RawEdge>) {
         let (parser, lang): (&mut Parser, &'static str) = match grammar {
+            // JSX in a `.js` file needs the TSX grammar.
+            "typescript" if is_js_with_jsx(path, source) => (&mut self.tsx, "tsx"),
             "typescript" => (&mut self.typescript, "typescript"),
             "tsx" => (&mut self.tsx, "tsx"),
             "python" => (&mut self.python, "python"),
@@ -1043,6 +1058,10 @@ impl Extractor {
         let Some(tree) = parser.parse(source, None) else {
             return (Vec::new(), Vec::new());
         };
+        if crate::deep::too_deep(tree.root_node()) {
+            self.too_deep = true;
+            return (Vec::new(), Vec::new());
+        }
 
         let mut minted: HashSet<String> = HashSet::new();
         minted.insert(path.to_string());
@@ -1073,10 +1092,12 @@ impl Extractor {
         let mut out = Vec::new();
         let mut edges = Vec::new();
         let file = FileCtx {
+            root: tree.root_node(),
             path,
             source,
             is_python,
             py: Default::default(),
+            jsx_locals: Default::default(),
             go: (lang == "go" && !crate::go_tree::go_skipped(path))
                 .then(|| crate::go_tree::GoFile::new(tree.root_node(), source)),
             java: (lang == "java")
@@ -1103,7 +1124,21 @@ impl Extractor {
             }
         }
         if matches!(lang, "typescript" | "tsx") {
-            edges.extend(collect_reexports(tree.root_node(), source, path));
+            edges.extend(collect_reexports(
+                tree.root_node(),
+                source,
+                path,
+                &imported_symbols,
+            ));
+            for (at, line) in file.jsx_locals.borrow().iter() {
+                let start = format!("L{line}-");
+                let edge: &mut RawEdge = &mut edges[*at];
+                edge.target_id = out
+                    .iter()
+                    .find(|n| Some(&n.name) == edge.name.as_ref() && n.span.starts_with(&start))
+                    .map(|n| n.id.clone());
+                edge.name = None;
+            }
         }
         if is_python {
             edges.push(
@@ -1288,6 +1323,8 @@ fn resolve_kt_defs(nodes: &[Node], edges: &mut [RawEdge]) {
 /// The per-file constants a walk needs at every node: the file id, its
 /// source text, and whether it is a Python file.
 struct FileCtx<'a> {
+    /// The root of the tree.
+    root: TsNode<'a>,
     path: &'a str,
     source: &'a str,
     is_python: bool,
@@ -1299,6 +1336,9 @@ struct FileCtx<'a> {
     java: Option<crate::java_tree::JavaFile>,
     /// The file facts and scope data for Kotlin call proofs.
     kt: Option<crate::kt_tree::KtFile>,
+    /// JSX edges with a local target: the index of the raw edge, and the
+    /// start line of the declaration.
+    jsx_locals: std::cell::RefCell<Vec<(usize, u32)>>,
 }
 
 /// The mutable collectors a walk writes into: minted ids, symbol nodes,
@@ -1433,7 +1473,7 @@ fn walk(node: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
                 let kt = file
                     .kt
                     .as_ref()
-                    .and_then(|k| k.call_rec(node, &name, receiver.as_deref(), source));
+                    .and_then(|k| k.call_rec(file.root, node, &name, receiver.as_deref(), source));
                 let recv_type = if via_member && lang == "go" && receiver == ctx.go_receiver_var {
                     ctx.enclosing_class.clone()
                 } else if lang == "r" && receiver.as_deref() == Some("super") {
@@ -1455,18 +1495,20 @@ fn walk(node: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
                     })
                 };
                 let py = if file.is_python {
-                    file.py.borrow_mut().call_rec(node, &name, source)
+                    file.py
+                        .borrow_mut()
+                        .call_rec(file.root, node, &name, source)
                 } else {
                     None
                 };
                 let go = file
                     .go
                     .as_ref()
-                    .and_then(|g| g.call_rec(node, &name, source));
+                    .and_then(|g| g.call_rec(file.root, node, &name, source));
                 let java = file
                     .java
                     .as_ref()
-                    .and_then(|j| j.call_rec(node, &name, arg_count, source));
+                    .and_then(|j| j.call_rec(file.root, node, &name, arg_count, source));
                 sink.edges.push(RawEdge {
                     source: ctx.parent_id.clone(),
                     relation: Relation::Calls,
@@ -1501,6 +1543,17 @@ fn walk(node: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
     }
     if let Some(edge) = value_arg_edge(node, ctx, file) {
         sink.edges.push(edge);
+    }
+    if matches!(
+        node.kind(),
+        "jsx_opening_element" | "jsx_self_closing_element"
+    ) {
+        if let Some((edge, line)) = jsx_edge(node, ctx, file) {
+            if let Some(line) = line {
+                file.jsx_locals.borrow_mut().push((sink.edges.len(), line));
+            }
+            sink.edges.push(edge);
+        }
     }
 
     if node.kind() == "identifier" {
@@ -1562,7 +1615,7 @@ fn emit_py_refs(call: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
             _ => continue,
         };
         let Ok(name) = name else { continue };
-        let py = file.py.borrow_mut().ref_rec(arg, name, source);
+        let py = file.py.borrow_mut().ref_rec(file.root, arg, name, source);
         let own = matches!(receiver.as_deref(), Some("self" | "cls"));
         if via_member && !own && py.is_none() {
             continue;
@@ -1664,6 +1717,356 @@ fn value_arg_edge(node: TsNode, ctx: &Ctx, file: &FileCtx) -> Option<RawEdge> {
     })
 }
 
+/// The `calls` edge for a JSX tag that names a component (`<Button />`,
+/// `<ui.Button />`), and the start line of the declaration when a local
+/// function or class of an enclosing scope binds the name. A lowercase tag
+/// is an HTML element. A name that a parameter or another local value binds
+/// gives no edge.
+fn jsx_edge(node: TsNode, ctx: &Ctx, file: &FileCtx) -> Option<(RawEdge, Option<u32>)> {
+    let source = file.source;
+    let text = |n: TsNode| n.utf8_text(source.as_bytes()).ok().map(str::to_string);
+    let tag = node.child_by_field_name("name")?;
+    let (local, member) = match tag.kind() {
+        "identifier" => (text(tag)?, None),
+        "member_expression" => {
+            let root = tag.child_by_field_name("object")?;
+            if root.kind() != "identifier" {
+                return None;
+            }
+            (
+                text(root)?,
+                Some(text(tag.child_by_field_name("property")?)?),
+            )
+        }
+        _ => return None,
+    };
+    if member.is_none() && local.starts_with(|c: char| c.is_lowercase()) {
+        return None;
+    }
+    let line = match binding_above(&crate::deep::above(file.root, tag), &local, source) {
+        Binding::Top => None,
+        Binding::Def(line) if member.is_none() => Some(line),
+        _ => return None,
+    };
+    let name = member.clone().unwrap_or_else(|| local.clone());
+    let binding = ctx.imported_symbols.get(&local).filter(|_| line.is_none());
+    let (import_name, ns_export) = match (binding.map(|b| &b.imported), member) {
+        (None, None) => (None, false),
+        (Some(ImportedName::Named(imported)), None) => (Some(imported.clone()), false),
+        (Some(ImportedName::Default), None) => (Some("default".to_string()), false),
+        (Some(ImportedName::Namespace), Some(member)) => (Some(member), false),
+        (Some(ImportedName::Named(imported)), Some(_)) => (Some(imported.clone()), true),
+        _ => return None,
+    };
+    let edge = RawEdge {
+        source: ctx.parent_id.clone(),
+        relation: Relation::Calls,
+        file: file.path.to_string(),
+        target_id: None,
+        specifier: binding.map(|b| b.specifier.clone()),
+        name: Some(name),
+        via_member: false,
+        recv_type: None,
+        arg_count: None,
+        kinds: Some(COMPONENT_KINDS.to_vec()),
+        implicit_self: false,
+        direct_export: false,
+        import_name,
+        default_export: false,
+        reexport: None,
+        ns_export,
+        by_value: true,
+        rust: None,
+        py: None,
+        go: None,
+        java: None,
+        cs: None,
+        kt: None,
+    };
+    Some((edge, line))
+}
+
+/// The kinds that a JSX tag can name.
+pub(crate) const COMPONENT_KINDS: [Kind; 2] = [Kind::Function, Kind::Class];
+
+/// What binds a name at one place in a TS or JS file.
+enum Binding {
+    /// An import or a declaration at the top level, or nothing.
+    Top,
+    /// A function or a class in an enclosing block, by its start line.
+    Def(u32),
+    /// A parameter, or a local value that is no function.
+    Other,
+}
+
+/// Reports whether the binding pattern `pattern` binds `name`. A type and a
+/// default value in the pattern bind nothing.
+fn pattern_binds(pattern: TsNode, name: &str, source: &str) -> bool {
+    let mut stack = vec![pattern];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "type_annotation" {
+            continue;
+        }
+        if matches!(
+            n.kind(),
+            "identifier" | "shorthand_property_identifier_pattern"
+        ) && n.utf8_text(source.as_bytes()) == Ok(name)
+        {
+            return true;
+        }
+        let value = match n.kind() {
+            "required_parameter" | "optional_parameter" => n.child_by_field_name("value"),
+            "assignment_pattern" | "object_assignment_pattern" => n.child_by_field_name("right"),
+            _ => None,
+        };
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor).filter(|c| Some(*c) != value));
+    }
+    false
+}
+
+/// Finds what binds `name` below the nodes `above`, the nearest first: the
+/// nearest scope wins, as in the language.
+fn binding_above(above: &[TsNode], name: &str, source: &str) -> Binding {
+    let is_name = |n: TsNode| n.utf8_text(source.as_bytes()) == Ok(name);
+    let binds = |pattern: TsNode| pattern_binds(pattern, name, source);
+    for &scope in above {
+        let head = match scope.kind() {
+            "program" => return Binding::Top,
+            "for_in_statement" => scope.child_by_field_name("left"),
+            "catch_clause" => scope.child_by_field_name("parameter"),
+            kind if is_function_boundary(kind) || kind == "generator_function" => scope
+                .child_by_field_name("parameters")
+                .or_else(|| scope.child_by_field_name("parameter")),
+            _ => None,
+        };
+        if head.is_some_and(binds) {
+            return Binding::Other;
+        }
+        // A named function or class expression binds its name inside itself.
+        let own = matches!(
+            scope.kind(),
+            "function_expression" | "function" | "generator_function" | "class"
+        );
+        if own && scope.child_by_field_name("name").is_some_and(is_name) {
+            return Binding::Other;
+        }
+        if !matches!(
+            scope.kind(),
+            "statement_block" | "for_statement" | "switch_case" | "switch_default" | "switch_body"
+        ) {
+            continue;
+        }
+        let mut cursor = scope.walk();
+        for stmt in scope.named_children(&mut cursor) {
+            match stmt.kind() {
+                "function_declaration"
+                | "generator_function_declaration"
+                | "class_declaration"
+                | "abstract_class_declaration" => {
+                    if stmt.child_by_field_name("name").is_some_and(is_name) {
+                        return Binding::Def(stmt.start_position().row as u32 + 1);
+                    }
+                }
+                "enum_declaration" => {
+                    if stmt.child_by_field_name("name").is_some_and(is_name) {
+                        return Binding::Other;
+                    }
+                }
+                "lexical_declaration" | "variable_declaration" => {
+                    let mut dc = stmt.walk();
+                    for declarator in stmt.named_children(&mut dc) {
+                        let Some(pattern) = declarator.child_by_field_name("name") else {
+                            continue;
+                        };
+                        if !binds(pattern) {
+                            continue;
+                        }
+                        let is_function = declarator
+                            .child_by_field_name("value")
+                            .is_some_and(|v| FUNCTION_VALUE_TYPES.contains(&v.kind()));
+                        return if is_function && is_name(pattern) {
+                            Binding::Def(declarator.start_position().row as u32 + 1)
+                        } else {
+                            Binding::Other
+                        };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Binding::Top
+}
+
+/// Functions that take a component and give a component.
+const COMPONENT_WRAPPERS: [&str; 8] = [
+    "forwardRef",
+    "memo",
+    "lazy",
+    "dynamic",
+    "observer",
+    "connect",
+    "styled",
+    "motion",
+];
+
+/// Reports whether the function `name` wraps a component: a known wrapper, or
+/// a function with a name like `withRouter` or `lazyWithRetry`.
+fn is_wrapper_name(name: &str) -> bool {
+    COMPONENT_WRAPPERS.contains(&name)
+        || ["with", "lazy"]
+            .iter()
+            .find_map(|start| name.strip_prefix(start))
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_uppercase()))
+}
+
+/// Reports whether `name` is written as a component: `Button` or `H1`, and
+/// not `MAX_SIZE`. A name such as `UserSchema` is a data schema.
+fn is_component_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_uppercase())
+        && !name.ends_with("Schema")
+        && (name.len() <= 2 || name.contains(|c: char| c.is_lowercase()))
+}
+
+/// `node` with no cast and no parentheses around it.
+fn plain_value(node: TsNode) -> TsNode {
+    let mut at = node;
+    while matches!(
+        at.kind(),
+        "as_expression"
+            | "satisfies_expression"
+            | "parenthesized_expression"
+            | "non_null_expression"
+    ) {
+        match at.named_child(0) {
+            Some(inner) => at = inner,
+            None => break,
+        }
+    }
+    at
+}
+
+/// Reports whether the call `node` makes a component: `memo(..)`,
+/// `React.forwardRef(..)`, `styled.div`, `connect(..)(..)`, or
+/// `Object.assign(Menu, { Item })`.
+fn is_wrapper_call(node: TsNode, source: &str) -> bool {
+    let mut at = node;
+    loop {
+        let next = match at.kind() {
+            "call_expression" => at.child_by_field_name("function"),
+            // The grammar reads `styled(Button)<Props>` before a template as
+            // one of these.
+            "non_null_expression" | "instantiation_expression" => at.named_child(0),
+            "binary_expression" => at.child_by_field_name("left"),
+            "member_expression" => {
+                let property = at.child_by_field_name("property");
+                let name = property.and_then(|p| p.utf8_text(source.as_bytes()).ok());
+                let object = at.child_by_field_name("object");
+                let from = object.and_then(|o| o.utf8_text(source.as_bytes()).ok());
+                if name.is_some_and(is_wrapper_name)
+                    || (from, name) == (Some("Object"), Some("assign"))
+                {
+                    return true;
+                }
+                object
+            }
+            "identifier" => return at.utf8_text(source.as_bytes()).is_ok_and(is_wrapper_name),
+            _ => return false,
+        };
+        match next {
+            Some(inner) => at = inner,
+            None => return false,
+        }
+    }
+}
+
+/// Reports whether an argument of the call `node` is a function with JSX in
+/// it, as in `factory((props) => <Box />)`.
+fn takes_jsx_function(node: TsNode) -> bool {
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let is_function = |n: &TsNode| matches!(n.kind(), "arrow_function" | "function_expression");
+    let mut stack: Vec<TsNode> = args
+        .named_children(&mut cursor)
+        .filter(is_function)
+        .collect();
+    while let Some(n) = stack.pop() {
+        if matches!(n.kind(), "jsx_element" | "jsx_self_closing_element") {
+            return true;
+        }
+        let mut cursor = n.walk();
+        stack.extend(n.named_children(&mut cursor));
+    }
+    false
+}
+
+/// Reports whether the top-level `const` declarator `node` holds a component
+/// that is no function in the syntax: a wrapper call, or another component by
+/// name (`const Dialog = DialogPrimitive.Root`) in a TSX or JSX file.
+fn is_component_const(node: TsNode, source: &str) -> bool {
+    let text = |n: Option<TsNode>| n.and_then(|n| n.utf8_text(source.as_bytes()).ok());
+    let top = node.parent().filter(|d| {
+        d.kind() == "lexical_declaration"
+            && d.parent()
+                .is_some_and(|p| matches!(p.kind(), "program" | "export_statement"))
+    });
+    let name = node.child_by_field_name("name");
+    let is_name = name.is_some_and(|n| n.kind() == "identifier");
+    if top.is_none() || !is_name || !text(name).is_some_and(is_component_name) {
+        return false;
+    }
+    let Some(value) = node.child_by_field_name("value").map(plain_value) else {
+        return false;
+    };
+    let has_jsx = || node.language().id_for_node_kind("jsx_element", true) != 0;
+    match value.kind() {
+        "call_expression" => is_wrapper_call(value, source) || takes_jsx_function(value),
+        "binary_expression" => {
+            let right = value.child_by_field_name("right");
+            right.is_some_and(|r| r.kind() == "template_string") && is_wrapper_call(value, source)
+        }
+        _ if !has_jsx() => false,
+        "identifier" => text(Some(value)).is_some_and(is_component_name),
+        "member_expression" => {
+            let root = value.child_by_field_name("object");
+            let is_motion = text(root) == Some("motion");
+            is_motion
+                || root.is_some_and(|r| r.kind() == "identifier")
+                    && text(root).is_some_and(is_component_name)
+                    && text(value.child_by_field_name("property")).is_some_and(is_component_name)
+        }
+        _ => false,
+    }
+}
+
+/// The name that `export default Button` gives, or the component that `export
+/// default memo(Button)` or `export default connect(..)(Button)` wraps.
+fn default_name(value: TsNode, source: &str) -> Option<String> {
+    let mut at = plain_value(value);
+    if at.kind() == "identifier" {
+        return at.utf8_text(source.as_bytes()).ok().map(str::to_string);
+    }
+    while at.kind() == "call_expression" && is_wrapper_call(at, source) {
+        let first = at.child_by_field_name("arguments")?.named_child(0)?;
+        at = plain_value(first);
+        if at.kind() == "identifier" {
+            return at.utf8_text(source.as_bytes()).ok().map(str::to_string);
+        }
+    }
+    None
+}
+
+/// Reports whether `path` is a plain JS file that holds JSX.
+pub(crate) fn is_js_with_jsx(path: &str, source: &str) -> bool {
+    [".js", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| path.ends_with(ext))
+        && (source.contains("/>") || source.contains("</"))
+}
+
 /// The `(specifier, import_name, ns_export)` a TS or JS call carries. A bare
 /// call of a binding gives the imported name (`None` when local and imported
 /// names match). A `ns.fn()` call on a namespace binding gives `fn`. An
@@ -1686,9 +2089,7 @@ fn call_import_specifier(
     let specifier = binding.specifier.clone();
     match (&binding.imported, via_member) {
         (ImportedName::Namespace, true) => Some((specifier, Some(name.to_string()), false)),
-        (ImportedName::Named(imported), true) if specifier.starts_with('.') => {
-            Some((specifier, Some(imported.clone()), true))
-        }
+        (ImportedName::Named(imported), true) => Some((specifier, Some(imported.clone()), true)),
         (ImportedName::Named(imported), false) if imported == name => {
             Some((specifier, None, false))
         }
@@ -1815,9 +2216,28 @@ fn has_token(node: TsNode, kind: &str) -> bool {
 /// (`export type { }`, `export type * from`, an inline `type` specifier)
 /// and a string name give no record. JS files give no re-export records in
 /// this slice, because only the TS and TSX grammars run this scan.
-fn collect_reexports(root: TsNode, source: &str, path: &str) -> Vec<RawEdge> {
+fn collect_reexports(
+    root: TsNode,
+    source: &str,
+    path: &str,
+    imports: &HashMap<String, ImportBinding>,
+) -> Vec<RawEdge> {
     let mut records = Vec::new();
-    let local = |export: String| export_record(path, None, ReExport::Local { export });
+    // `name` is the local name that the export gives, when one is known.
+    let local = |export: String, name: Option<String>| {
+        let import = name.as_ref().and_then(|n| imports.get(n));
+        let imported = import.map(|b| match &b.imported {
+            ImportedName::Named(name) => name.clone(),
+            ImportedName::Default => "default".to_string(),
+            ImportedName::Namespace => "*".to_string(),
+        });
+        let record = ReExport::Local {
+            export,
+            local: name.filter(|_| import.is_none()),
+            imported,
+        };
+        export_record(path, import.map(|b| b.specifier.clone()), record)
+    };
     let mut cursor = root.walk();
     for stmt in root.named_children(&mut cursor) {
         if stmt.kind() != "export_statement" || has_token(stmt, "type") || stmt.has_error() {
@@ -1861,7 +2281,7 @@ fn collect_reexports(root: TsNode, source: &str, path: &str) -> Vec<RawEdge> {
                                 Some(from),
                                 ReExport::Named { export, imported },
                             ),
-                            None => local(export),
+                            None => local(export, Some(imported)),
                         });
                     }
                 }
@@ -1871,7 +2291,12 @@ fn collect_reexports(root: TsNode, source: &str, path: &str) -> Vec<RawEdge> {
         if let (Some(from), true) = (from, plain_star) {
             records.push(export_record(path, Some(from), ReExport::Star));
         }
-        records.extend(local_export_names(stmt, source).into_iter().map(local));
+        let given = stmt
+            .child_by_field_name("value")
+            .and_then(|v| default_name(v, source));
+        for export in local_export_names(stmt, source) {
+            records.push(local(export, given.clone()));
+        }
     }
     records
 }
@@ -1904,7 +2329,8 @@ fn local_export_names(stmt: TsNode, source: &str) -> Vec<String> {
     for declarator in decl.named_children(&mut cursor) {
         let is_function = declarator
             .child_by_field_name("value")
-            .is_some_and(|v| FUNCTION_VALUE_TYPES.contains(&v.kind()));
+            .is_some_and(|v| FUNCTION_VALUE_TYPES.contains(&v.kind()))
+            || is_component_const(declarator, source);
         if declarator.kind() == "variable_declarator" && !is_function {
             if let Some(name) = declarator.child_by_field_name("name") {
                 insert_bound_names(name, source, &mut names);
@@ -2002,7 +2428,7 @@ fn emit_definition(node: TsNode, desc: Desc, ctx: &Ctx, file: &FileCtx, sink: &m
     let raw_text = source_slice(source, hash_node.start_byte(), hash_node.end_byte());
     let body_hash = hex_sha256(raw_text.as_bytes());
     let body_text = Some(cap_chars(collapse_whitespace(&raw_text), MAX_BODY_CHARS));
-    let exported = exported_for(ctx.lang, node, &name, source, ctx);
+    let exported = exported_for(file.root, node, &name, source, ctx);
     let owner = if kind == Kind::Method {
         owner.or_else(|| ctx.enclosing_class.clone())
     } else {
@@ -3337,7 +3763,7 @@ fn describe_ts<'a>(node: TsNode<'a>, source: &str) -> Option<Desc<'a>> {
         "enum_declaration" => Kind::Enum,
         "variable_declarator" => {
             let value = node.child_by_field_name("value")?;
-            if FUNCTION_VALUE_TYPES.contains(&value.kind()) {
+            if FUNCTION_VALUE_TYPES.contains(&value.kind()) || is_component_const(node, source) {
                 Kind::Function
             } else {
                 return None;
@@ -4048,8 +4474,8 @@ fn swift_super_class_name(node: TsNode, source: &str) -> Option<String> {
 /// Dispatches the `exported` rule by grammar. Kotlin comes later. R runs
 /// `r_exported` here too, since it needs `ctx.r_r6_access` and the roxygen
 /// comment scan off the matched node.
-fn exported_for(lang: &str, node: TsNode, name: &str, source: &str, ctx: &Ctx) -> bool {
-    match lang {
+fn exported_for(root: TsNode, node: TsNode, name: &str, source: &str, ctx: &Ctx) -> bool {
+    match ctx.lang {
         "python" => !name.starts_with('_'),
         "go" => go_exported(name),
         "java" => java_exported(node),
@@ -4057,7 +4483,7 @@ fn exported_for(lang: &str, node: TsNode, name: &str, source: &str, ctx: &Ctx) -
         "swift" => swift_exported(node, source),
         "kotlin" => kotlin_exported(node, source),
         "r" => r_exported(name, ctx, node, source),
-        _ => exported_ts(node),
+        _ => exported_ts(root, node),
     }
 }
 
@@ -4148,7 +4574,26 @@ fn heritage_gate(lang: &str, kind: Kind) -> bool {
 /// at its `value` child's `body` field instead.
 fn header_end(node: TsNode, is_declarator: bool) -> usize {
     let target = if is_declarator {
-        node.child_by_field_name("value")
+        let value = node.child_by_field_name("value").map(plain_value);
+        // A component made by a wrapper call: the header ends at the body of
+        // the function inside the call, or at the styles of a template.
+        let mut at = value;
+        let styles = value
+            .filter(|v| v.kind() == "binary_expression")
+            .and_then(|v| v.child_by_field_name("right"));
+        if let Some(styles) = styles.filter(|r| r.kind() == "template_string") {
+            return styles.start_byte();
+        }
+        while let Some(call) = at.filter(|v| v.kind() == "call_expression") {
+            let Some(arguments) = call.child_by_field_name("arguments") else {
+                break;
+            };
+            if arguments.kind() == "template_string" {
+                return arguments.start_byte();
+            }
+            at = arguments.named_child(0).map(plain_value);
+        }
+        at
     } else {
         Some(node)
     };
@@ -4159,15 +4604,10 @@ fn header_end(node: TsNode, is_declarator: bool) -> usize {
 }
 
 /// Reports whether any ancestor of `node` is an `export_statement`.
-fn exported_ts(node: TsNode) -> bool {
-    let mut current = node.parent();
-    while let Some(n) = current {
-        if n.kind() == "export_statement" {
-            return true;
-        }
-        current = n.parent();
-    }
-    false
+fn exported_ts(root: TsNode, node: TsNode) -> bool {
+    crate::deep::above(root, node)
+        .iter()
+        .any(|n| n.kind() == "export_statement")
 }
 
 /// Reports whether `node` is a named top-level `export`: its parent, or
@@ -5488,11 +5928,13 @@ mod tests {
         }
     }
 
-    fn local(export: &str) -> (Option<String>, ReExport) {
+    fn local(export: &str, name: Option<&str>) -> (Option<String>, ReExport) {
         (
             None,
             ReExport::Local {
                 export: export.to_string(),
+                local: name.map(str::to_string),
+                imported: None,
             },
         )
     }
@@ -5559,11 +6001,11 @@ mod tests {
             records(src),
             [
                 from("./x", ReExport::Star),
-                local("v"),
-                local("w"),
-                local("h"),
-                local("k"),
-                local("default"),
+                local("v", None),
+                local("w", None),
+                local("h", Some("h")),
+                local("k", Some("h")),
+                local("default", None),
             ]
         );
         assert_eq!(records("export default function build() {}\n"), []);
@@ -5599,7 +6041,8 @@ mod tests {
         assert_eq!(call("fn"), some("./b", "tools", true));
         assert_eq!(call("g"), some("./b", "a", true));
         assert_eq!(call("h"), some("./c", "h", false));
-        assert_eq!(call("i"), (None, None, false));
+        // The link step looks for `pkg` in the workspace.
+        assert_eq!(call("i"), some("pkg", "pk", true));
         assert_eq!(call("j"), (None, None, false));
     }
 

@@ -26,6 +26,7 @@ use crate::resolve::{resolve_edges_with_context, GoModule};
 use crate::rust_crates::{CrateSource, Locks};
 use crate::rust_tree::{packages, RustPackage};
 use crate::stamp::extractor_stamp;
+use crate::ts_modules::{is_ts_config, TsModules};
 
 /// Marker file names that mark a monorepo scope root.
 const SCOPE_MARKERS: [&str; 9] = [
@@ -140,6 +141,7 @@ pub fn build_graph(root: &Path, context_dir: &Path) -> std::io::Result<Graph> {
     let locks = discover_locks(root, &files);
     let rust_packages = discover_rust_packages(root, &files, &locks);
     let crates = CrateSource::of_machine(locks, None, false);
+    let ts_modules = TsModules::read(root, &files, read_workspace_globs(root).as_deref());
     let (mut graph, mut raw_edges) = build_graph_with_raw(root, context_dir)?;
     stamp_cs_projects(root, &files, &mut raw_edges);
     graph.edges = resolve_edges_with_context(
@@ -148,6 +150,7 @@ pub fn build_graph(root: &Path, context_dir: &Path) -> std::io::Result<Graph> {
         &go_modules,
         &rust_packages,
         Some(&crates),
+        &ts_modules,
     );
     graph.meta.edge_count = graph.edges.len();
     Ok(graph)
@@ -500,6 +503,18 @@ fn extract_text(
     None
 }
 
+/// The message for the file `id`, when it nested too deep for the extractor
+/// that just read it.
+fn take_too_deep(
+    id: &str,
+    extractor: &mut Extractor,
+    generic_extractor: &mut GenericExtractor,
+) -> Option<String> {
+    let native = std::mem::take(&mut extractor.too_deep);
+    let generic = std::mem::take(&mut generic_extractor.too_deep);
+    (native || generic).then(|| crate::deep::message(id))
+}
+
 /// The language label a file claims under, by the same tier priority as
 /// [`extract_one`], with no read or parse. [`build_graph_cached`] needs
 /// this on a cache hit, where the label never changes even though the
@@ -525,8 +540,8 @@ pub fn claims(rel: &Path) -> bool {
 }
 
 /// Whether the link or the walk reads `rel` from disk: a scope marker, a Go
-/// module file, a pnpm workspace file, a Cargo manifest or lock file, or a C#
-/// project file.
+/// module file, a pnpm workspace file, a Cargo manifest or lock file, a TS
+/// config file, or a C# project file.
 /// An edit to such a file can change the links of other files.
 pub fn read_at_link(rel: &Path) -> bool {
     let name = rel.file_name().and_then(|n| n.to_str()).unwrap_or("");
@@ -535,6 +550,7 @@ pub fn read_at_link(rel: &Path) -> bool {
         || [".csproj", ".props", ".targets"]
             .iter()
             .any(|ext| name.ends_with(ext))
+        || is_ts_config(&to_slash(rel))
 }
 
 /// Whether a build would fingerprint `rel`: true for every tier
@@ -565,7 +581,7 @@ pub(crate) fn claimed_count(files: &[PathBuf]) -> usize {
 
 /// A breadth-tier file's own node: `origin: generic`, `chars` in UTF-8
 /// bytes, and no residual `body_text`.
-fn generic_file_node(id: &str, source: &str) -> Node {
+pub(crate) fn generic_file_node(id: &str, source: &str) -> Node {
     let name = id.rsplit('/').next().unwrap_or(id).to_string();
     let end_line = source.matches('\n').count() as u32 + 1;
     Node {
@@ -730,7 +746,7 @@ pub fn build_graph_cached_with(
     context_dir: &Path,
     opts: &mut BuildOptions,
 ) -> std::io::Result<BuildReport> {
-    build_guarded(root, context_dir, opts, None)
+    crate::deep::with_stack(|| build_guarded(root, context_dir, opts, None))
 }
 
 /// The build, with an optional memory reader for the guard. A test passes
@@ -903,6 +919,13 @@ fn build_guarded(
         let mut entry_nodes = vec![file_node];
         entry_nodes.extend(symbols);
         let comment_bag = sieve_core::askindex::comment_bag(&id, &text);
+        let error = take_too_deep(&id, &mut extractor, &mut generic_extractor);
+        match &error {
+            Some(message) => errors.push(message.clone()),
+            None => {
+                languages.insert(label);
+            }
+        }
         new_files.insert(
             id,
             CacheEntry {
@@ -911,11 +934,10 @@ fn build_guarded(
                 hash,
                 nodes: entry_nodes,
                 raw_edges: edges,
-                error: None,
+                error,
                 comment_bag,
             },
         );
-        languages.insert(label);
     }
 
     // Stop before the cache write. A stopped build writes only the marker
@@ -1032,6 +1054,8 @@ fn link_core(
     timer.lap("rust packages");
     stamp_cs_projects(root, files, &mut raw_edges);
     timer.lap("cs projects");
+    let ts_modules = TsModules::read(root, files, read_workspace_globs(root).as_deref());
+    timer.lap("ts modules");
     let mut graph = assemble(root, files, nodes, &raw_edges, languages, scopes);
     timer.lap("modules and assemble");
     graph.edges = resolve_edges_with_context(
@@ -1040,6 +1064,7 @@ fn link_core(
         &go_modules,
         &rust_packages,
         Some(&crates),
+        &ts_modules,
     );
     graph.meta.edge_count = graph.edges.len();
     timer.lap("link");
@@ -1128,19 +1153,20 @@ pub fn fresh_entry(
     };
     let hash = hex_sha256(text.as_bytes());
     let Some((file_node, symbols, edges, _)) =
-        extract_text(rel, &text, &mut extractors.0, &mut extractors.1)
+        crate::deep::with_stack(|| extract_text(rel, &text, &mut extractors.0, &mut extractors.1))
     else {
         return Ok(None);
     };
     let mut nodes = vec![file_node];
     nodes.extend(symbols);
+    let error = take_too_deep(id, &mut extractors.0, &mut extractors.1);
     Ok(Some(CacheEntry {
         size,
         mtime_ms,
         hash,
         nodes,
         raw_edges: edges,
-        error: None,
+        error,
         comment_bag: sieve_core::askindex::comment_bag(id, &text),
     }))
 }

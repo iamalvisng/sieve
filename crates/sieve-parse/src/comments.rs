@@ -49,8 +49,11 @@ fn strip_markers(line: &str) -> &str {
 /// `(first row, last row, standalone, text)`. A node is a comment when its
 /// kind name holds `comment`. A comment is standalone when only blanks
 /// come before it on its first line.
-fn collect(node: TsNode, source: &str, out: &mut Vec<(usize, usize, bool, String)>) {
-    if node.kind().contains("comment") {
+fn collect(root: TsNode, source: &str, out: &mut Vec<(usize, usize, bool, String)>) {
+    crate::deep::each_node(root, |node, _| {
+        if !node.kind().contains("comment") {
+            return true;
+        }
         let (a, b) = (node.start_position(), node.end_position());
         let line_start = source[..node.start_byte()].rfind('\n').map_or(0, |p| p + 1);
         let standalone = source[line_start..node.start_byte()].trim().is_empty();
@@ -63,12 +66,8 @@ fn collect(node: TsNode, source: &str, out: &mut Vec<(usize, usize, bool, String
             .collect::<Vec<_>>()
             .join(" ");
         out.push((a.row + 1, b.row + 1, standalone, text));
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect(child, source, out);
-    }
+        false
+    });
 }
 
 /// The comment blocks that lie inside lines `first` to `last` (1-based) of

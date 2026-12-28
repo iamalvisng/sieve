@@ -760,6 +760,37 @@ mod tests {
         }
     }
 
+    /// An edit of `paths` moves the links of a file that did not change.
+    #[test]
+    fn an_edit_of_a_ts_config_moves_the_links() {
+        let dir = TempDir::new("ts-config");
+        let root = &dir.path;
+        let button = "export const Button = () => <b />;\n";
+        write_repo_file(root, "old/button.tsx", button);
+        write_repo_file(root, "new/button.tsx", button);
+        let page = "import { Button } from '@/button';\nexport const Page = () => <Button />;\n";
+        write_repo_file(root, "page.tsx", page);
+        let context_dir = root.join("sieve");
+        let target = || {
+            let edges = read_wiring(&context_dir).edges;
+            let of_page = |e: &sieve_core::Edge| {
+                e.source == "page.tsx#Page" && e.relation == sieve_core::Relation::Calls
+            };
+            edges.into_iter().find(of_page).map(|e| e.target)
+        };
+        rebuild_graph_only(root, &context_dir).expect("build graph");
+        assert_eq!(target(), None);
+        for folder in ["old", "new"] {
+            let config = format!(
+                "{{\"compilerOptions\": {{\"paths\": {{\"@/*\": [\"./{folder}/*\"]}}}}}}\n"
+            );
+            write_repo_file(root, "tsconfig.json", &config);
+            let outcome = ensure_fresh_graph(root, &context_dir, &RefreshOptions::default());
+            assert!(outcome.refreshed, "{folder}");
+            assert_eq!(target(), Some(format!("{folder}/button.tsx#Button")));
+        }
+    }
+
     #[test]
     fn a_clean_tree_gives_no_note_and_writes_nothing() {
         let dir = TempDir::new("clean");

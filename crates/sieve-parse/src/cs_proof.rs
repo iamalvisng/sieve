@@ -332,10 +332,9 @@ impl CsFile {
 
     /// Finds the scope root and the innermost type of `call`. A call
     /// outside a member body gives `None`.
-    fn locate<'a>(&self, call: TsNode<'a>) -> Option<Loc<'a>> {
+    fn locate<'a>(&self, top: TsNode<'a>, call: TsNode<'a>) -> Option<Loc<'a>> {
         let mut root = None;
-        let mut cur = call.parent();
-        while let Some(p) = cur {
+        for p in crate::deep::above(top, call) {
             let k = p.kind();
             if k == "global_statement" {
                 return None;
@@ -346,7 +345,6 @@ impl CsFile {
                 let ty = *self.by_node.get(&p.id())?;
                 return Some(Loc { root: root?, ty });
             }
-            cur = p.parent();
         }
         None
     }
@@ -356,7 +354,7 @@ impl CsFile {
         let mut out = Vec::new();
         let mut stack = vec![root];
         while let Some(n) = stack.pop() {
-            if let Some(site) = self.site(n, source) {
+            if let Some(site) = self.site(root, n, source) {
                 out.push(site);
             }
             let mut c = n.walk();
@@ -367,7 +365,7 @@ impl CsFile {
     }
 
     /// The call site that the node `n` is, when it is a call.
-    fn site(&self, n: TsNode, source: &str) -> Option<CsSite> {
+    fn site<'a>(&self, top: TsNode<'a>, n: TsNode<'a>, source: &str) -> Option<CsSite> {
         let src = source.as_bytes();
         let (name, bare) = match n.kind() {
             "invocation_expression" => {
@@ -391,7 +389,7 @@ impl CsFile {
             return None;
         }
         let arity = count_args(n.child_by_field_name("arguments"));
-        let rec = self.call_rec(n, &name, arity, source);
+        let rec = self.call_rec(top, n, &name, arity, source);
         Some(CsSite {
             at: n.start_byte(),
             name,
@@ -402,12 +400,19 @@ impl CsFile {
 
     /// The proof record for the call node `call` of `name`, or `None` when
     /// the call has no shape the index can prove.
-    pub fn call_rec(&self, call: TsNode, name: &str, arity: u32, source: &str) -> Option<CsRec> {
+    pub fn call_rec<'a>(
+        &self,
+        top: TsNode<'a>,
+        call: TsNode<'a>,
+        name: &str,
+        arity: u32,
+        source: &str,
+    ) -> Option<CsRec> {
         if self.rec.broken || self.rec.dynamic {
             return None;
         }
         let src = source.as_bytes();
-        let loc = self.locate(call)?;
+        let loc = self.locate(top, call)?;
         let scope = self.scope_of(loc.root, src);
         let mut recv = None;
         let shape = match call.kind() {

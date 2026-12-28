@@ -5,6 +5,29 @@ All notable changes to this project are in this file.
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.14] - 2026-12-28
+
+This release makes `sieve callers` and `sieve impact` work on React components, and one deeply nested file no longer stops the build.
+
+After the update, run `sieve build` once in each repo. Until then, or until the next edit in the repo, the old index answers.
+
+### Added
+
+- React: a JSX tag is an exact link to its component. The component can be a function, a class or a wrapped one: `memo`, `forwardRef`, `styled`, `lazy`, `observer`, `connect`, or a call that takes a function with JSX in it. On 12 public repos, 91,955 new exact links from tags and plain calls agree with the TypeScript compiler, and 0 are wrong. 96% of the plain tags (`<Button>`) that name a component of the repo have a link. For tags with a dot (`<Row.Cell>`), it is 67%. See [Benchmarks](docs/guide/benchmarks.md). A component that the code gets as a parameter has no link.
+- TypeScript and JavaScript: an import can also name its file through `paths` or `baseUrl` of `tsconfig.json`, `imports` of `package.json`, or a package of your workspace. This holds for plain calls too. `export { X }` and `export default memo(X)` lead to the declaration.
+- Rust: a file that no `Cargo.toml` covers gets exact links for calls to code in the same file. Before, only a bare call and a method of `self` had one there.
+
+### Changed
+
+- An answer after an edit is slower in a React repo: 0.95 s to 1.2 s on documenso (about 10,000 symbols), 0.08 s to 0.11 s on bulletproof-react. A full build takes about 7% more time.
+- `sieve init` no longer writes `subagentStatusLine`, because Claude Code 2.1.323 removed that setting. Run `sieve init` again to remove the value that an older Sieve wrote. A value of your own stays.
+
+### Fixed
+
+- One file with thousands of nested levels stopped `sieve build`, each query and the MCP server with a stack overflow. A file with more than 5,000 levels now stays in the index without its symbols, and the build names it. In 103,416 real files, the deepest has 713 levels.
+- A Java, Go, Python, C# or Kotlin file with about 1,600 nested or chained calls took more than 25 s. It now takes less than 0.5 s.
+- A `.js` file with JSX in it is now parsed as JSX. Before, the parser lost symbols there.
+
 ## [0.2.13] - 2026-12-26
 
 This release finds the target of most Rust calls, and `sieve callers` now says what it does not know.

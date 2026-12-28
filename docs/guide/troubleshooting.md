@@ -22,6 +22,10 @@ To rebuild, run `sieve build`. Add `--no-reuse` to parse every file again.
 - Sieve indexes only [supported extensions](languages.md).
 - `sieve impact` reports a changed file that no parser claims, or a file that the
   index does not hold yet.
+- A file whose code nests more than 5,000 levels deep has no symbols. `sieve build`
+  names it.
+- After an update of Sieve, run `sieve build` once, so that the new version reads
+  your files.
 - A folder that the walk skips by default needs `--include-dir <name>`.
 - A nested Git clone needs `--follow-nested-repos`. A submodule needs `--follow-submodules`.
 

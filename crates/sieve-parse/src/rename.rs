@@ -11,6 +11,7 @@ mod apply_tests;
 mod glob;
 use glob::Reach;
 mod policy;
+pub(crate) use policy::parse_jsonc;
 #[cfg(test)]
 mod tests;
 
@@ -344,8 +345,10 @@ pub fn plan_rename(
 ) -> Result<Plan, RenameError> {
     fs::create_dir_all(context_dir)?;
     let lock = acquire_refresh_lock(context_dir)?.ok_or(RenameError::LockBusy)?;
-    let kept = rebuild_keeping(root, context_dir)?;
-    let plan = plan_from_build(root, context_dir, &kept, symbol, new_name, in_prefix, true);
+    let plan = crate::deep::with_stack(|| {
+        let kept = rebuild_keeping(root, context_dir)?;
+        plan_from_build(root, context_dir, &kept, symbol, new_name, in_prefix, true)
+    });
     drop(lock);
     plan
 }
@@ -605,7 +608,7 @@ fn parse(parsers: &mut Parsers, grammar: &str, text: &str) -> Option<Tree> {
     } else {
         &mut parsers.ts
     };
-    parser.parse(text, None)
+    crate::deep::parse(parser, text)
 }
 
 struct Parsers {
@@ -914,7 +917,13 @@ impl<'a> Run<'a> {
                 continue;
             }
             let Some(tree) = parse(&mut parsers, grammar, &text) else {
-                self.refuse(path, 1, 1, Reason::ParseError, "the file does not parse");
+                self.refuse(
+                    path,
+                    1,
+                    1,
+                    Reason::ParseError,
+                    "the file does not parse, or its code nests too deep",
+                );
                 continue;
             };
             let scopes = scope_file(&tree, &text, self.old);

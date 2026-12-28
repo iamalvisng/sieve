@@ -106,20 +106,39 @@ impl PyScopes {
     /// chain does not prove one target. A bare call or a dotted call whose
     /// first name is a module-level binding gives `PyRec::Call`, for the
     /// module map to prove.
-    pub fn call_rec(&mut self, call: TsNode, name: &str, source: &str) -> Option<PyRec> {
+    pub fn call_rec<'a>(
+        &mut self,
+        root: TsNode<'a>,
+        call: TsNode<'a>,
+        name: &str,
+        source: &str,
+    ) -> Option<PyRec> {
         let func = call.child_by_field_name("function")?;
-        self.func_rec(func, call, name, source.as_bytes())
+        self.func_rec(root, func, call, name, source.as_bytes())
     }
 
     /// The proof for the name or attribute `arg` used as a value, by the
     /// same rules as a call of `name` at that place.
-    pub fn ref_rec(&mut self, arg: TsNode, name: &str, source: &str) -> Option<PyRec> {
-        self.func_rec(arg, arg, name, source.as_bytes())
+    pub fn ref_rec<'a>(
+        &mut self,
+        root: TsNode<'a>,
+        arg: TsNode<'a>,
+        name: &str,
+        source: &str,
+    ) -> Option<PyRec> {
+        self.func_rec(root, arg, arg, name, source.as_bytes())
     }
 
-    fn func_rec(&mut self, func: TsNode, call: TsNode, name: &str, src: &[u8]) -> Option<PyRec> {
+    fn func_rec<'a>(
+        &mut self,
+        root: TsNode<'a>,
+        func: TsNode<'a>,
+        call: TsNode<'a>,
+        name: &str,
+        src: &[u8],
+    ) -> Option<PyRec> {
         match func.kind() {
-            "identifier" => match self.locate(call, name, src) {
+            "identifier" => match self.locate(root, call, name, src) {
                 Loc::Def(rec) => Some(rec),
                 Loc::Module => Some(PyRec::Call { chain: Vec::new() }),
                 Loc::Stop => None,
@@ -129,7 +148,7 @@ impl PyScopes {
                     return None;
                 }
                 let chain = dotted_chain(func.child_by_field_name("object")?, src)?;
-                match self.locate(call, &chain[0], src) {
+                match self.locate(root, call, &chain[0], src) {
                     Loc::Module => Some(PyRec::Call { chain }),
                     _ => None,
                 }
@@ -186,11 +205,11 @@ impl PyScopes {
     }
 
     /// Finds the binding of `name` along the scope chain of `call`.
-    fn locate(&mut self, call: TsNode, name: &str, src: &[u8]) -> Loc {
+    fn locate<'a>(&mut self, root: TsNode<'a>, call: TsNode<'a>, name: &str, src: &[u8]) -> Loc {
         let mut class_visible = true;
         let mut prev = call;
         let mut node = call;
-        while let Some(parent) = node.parent() {
+        for parent in crate::deep::above(root, call) {
             let kind = parent.kind();
             if matches!(
                 kind,
@@ -215,7 +234,7 @@ impl PyScopes {
                     return Loc::Stop;
                 }
                 if table.globals.contains(name) && kind != "module" {
-                    return self.module_lookup(parent, name, src);
+                    return self.module_lookup(root, name, src);
                 }
                 if let Some(b) = table.names.get(name) {
                     return loc_of(b, kind == "module");
@@ -230,12 +249,8 @@ impl PyScopes {
         Loc::Stop
     }
 
-    /// The binding from the module scope above `scope`.
-    fn module_lookup(&mut self, scope: TsNode, name: &str, src: &[u8]) -> Loc {
-        let mut root = scope;
-        while let Some(p) = root.parent() {
-            root = p;
-        }
+    /// The binding from the module scope `root`.
+    fn module_lookup(&mut self, root: TsNode, name: &str, src: &[u8]) -> Loc {
         let table = self.table(root, src);
         if table.stop_all || table.wild {
             return Loc::Stop;

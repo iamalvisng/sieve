@@ -1299,9 +1299,8 @@ impl<'r, 'e> Run<'r, 'e> {
                     let w = self.e.w;
                     let home = w.insts[w.adts[a as usize] as usize].scopes + d.scope;
                     // The compiler skips a field that the code cannot see.
-                    if d.is_enum
-                        || (self.e.derefs.contains(&a) && !w.within(w.module(home), self.scope))
-                    {
+                    let derefs = self.e.derefs.contains(&a) || !w.has_crate(home);
+                    if d.is_enum || (derefs && !w.within(w.module(home), self.scope)) {
                         return Ty::Unknown("field");
                     }
                     let n = self.names[name as usize];
@@ -1319,16 +1318,6 @@ impl<'r, 'e> Run<'r, 'e> {
         Ty::Unknown("field")
     }
 
-    /// Without a manifest the crate of the file is not known. Then only a bare
-    /// call and a method of `self` get a link.
-    fn known(&self, simple: bool, f: u32) -> Result<u32, &'static str> {
-        if simple || self.e.w.has_crate(self.scope) {
-            Ok(f)
-        } else {
-            Err("no manifest")
-        }
-    }
-
     /// The types of the arguments of a call. A function that is a whole
     /// argument, as in `.map(f)`, gets a link too.
     ///
@@ -1339,8 +1328,7 @@ impl<'r, 'e> Run<'r, 'e> {
         for id in list {
             if let Expr::Path(p) = &b.exprs[*id as usize] {
                 if let Some(f) = self.function_value(p) {
-                    let target = self.known(p.len() == 1, f);
-                    self.site(*id, p[p.len() - 1].name, line, false, target);
+                    self.site(*id, p[p.len() - 1].name, line, false, Ok(f));
                 }
             }
         }
@@ -1427,10 +1415,10 @@ impl<'r, 'e> Run<'r, 'e> {
                 Some(Def::Adt(_))
             )
         };
+        let alone = || self.trait_mask(name).is_none() && !self.is_open();
         !hit.weak
-            || (hit.bounds && bare)
             || self.s.mode == Mode::Guess
-            || (self.trait_mask(name).is_none() && !self.is_open())
+            || (!self.has_hidden_impls() && ((hit.bounds && bare) || alone()))
     }
 
     fn site(
@@ -1500,7 +1488,7 @@ impl<'r, 'e> Run<'r, 'e> {
         };
         match found {
             Some(Def::Fn(f)) => {
-                self.site(id, name, line, false, self.known(names.len() == 1, f));
+                self.site(id, name, line, false, Ok(f));
                 return self.result(f, Map::new(), &p[p.len() - 1].args, &types);
             }
             Some(_) => {
@@ -1526,7 +1514,7 @@ impl<'r, 'e> Run<'r, 'e> {
         match &ty {
             Ty::Adt(..) => match self.associated(&ty, fname) {
                 Own::Fn(hit) if self.is_sure(&hit, head, fname) => {
-                    self.site(id, name, line, false, self.known(false, hit.f));
+                    self.site(id, name, line, false, Ok(hit.f));
                     let types = if hit.form == Form::None {
                         &types[..]
                     } else {
@@ -1665,9 +1653,7 @@ impl<'r, 'e> Run<'r, 'e> {
         let types = self.arguments(args, base, line);
         match found {
             Ok(Target::Fn(f, map)) => {
-                let own = matches!(&self.b.exprs[recv as usize], Expr::Path(p)
-                    if matches!(&self.path_names(p)[..], [n] if *n == self.e.w.words.this));
-                self.site(id, name, line, true, self.known(own, f));
+                self.site(id, name, line, true, Ok(f));
                 self.result(f, map, generics, &types)
             }
             Ok(Target::Std(r, base)) => {
@@ -1719,7 +1705,8 @@ impl<'r, 'e> Run<'r, 'e> {
         let only_std = matches!(self.trait_mask(name), None | Some((_, Def::Std(..))));
         let known = |t: &Ty| match t {
             Ty::Adt(a, args) => {
-                !self.e.methods.contains_key(&(*a, name))
+                !self.has_hidden_impls()
+                    && !self.e.methods.contains_key(&(*a, name))
                     && !self.e.trait_methods.contains_key(&(*a, name))
                     && self.e.clones.contains(a)
                     && args.is_empty()
@@ -1777,7 +1764,8 @@ impl<'r, 'e> Run<'r, 'e> {
         let done = |own: Own, t: &Ty| -> Result<Target, &'static str> {
             match own {
                 Own::Fn(hit) => {
-                    if hit.weak && !loose && (traits.is_some() || open) {
+                    let doubt = traits.is_some() || open || self.has_hidden_impls();
+                    if hit.weak && !loose && doubt {
                         return Err("the `impl` can fail to apply");
                     }
                     Ok(Target::Fn(hit.f, hit.map))
@@ -1896,10 +1884,18 @@ impl<'r, 'e> Run<'r, 'e> {
             Own::Fn(h) if h.weak && self.s.mode == Mode::Exact => {
                 Err("the `impl` can fail to apply")
             }
+            // A method of the type itself comes first.
+            Own::Fn(_) if self.has_hidden_impls() => Err("another file can hold the method"),
             Own::Fn(h) => Ok(Some(h)),
             Own::Stop(w) => Err(w),
             _ => Ok(None),
         }
+    }
+
+    /// True when another file can hold an `impl` for a type of this file. This
+    /// index cannot tie the two, because no Cargo package holds the file.
+    fn has_hidden_impls(&self) -> bool {
+        self.s.mode == Mode::Exact && !self.e.w.has_crate(self.scope)
     }
 
     /// A newer standard library can add a method to `Iterator` that takes the

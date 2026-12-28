@@ -223,7 +223,8 @@ fn extracted_ids(
     rel: &str,
     extractors: &mut (Extractor, GenericExtractor),
 ) -> HashMap<String, String> {
-    match extract_one(root, Path::new(rel), &mut extractors.0, &mut extractors.1) {
+    let (native, generic) = extractors;
+    match crate::deep::with_stack(|| extract_one(root, Path::new(rel), native, generic)) {
         Ok(Some((file_node, symbols, _, _))) => std::iter::once(file_node)
             .chain(symbols)
             .map(|n| (n.id, n.body_hash))

@@ -1318,23 +1318,19 @@ pub fn merge_claude_settings(
     let existing_statusline = existing_oj.as_ref().and_then(|o| o.get("statusLine"));
     apply_statusline(
         &mut root,
-        "statusLine",
         existing_statusline,
         &statusline,
         no_statusline,
         &mut warnings,
     );
-    let existing_subagent = existing_oj
+    // Claude Code 2.1.323 removed this setting. An older Sieve wrote it, so
+    // Sieve's own value goes. A value of the user stays.
+    if existing_oj
         .as_ref()
-        .and_then(|o| o.get("subagentStatusLine"));
-    apply_statusline(
-        &mut root,
-        "subagentStatusLine",
-        existing_subagent,
-        &statusline,
-        no_statusline,
-        &mut warnings,
-    );
+        .is_some_and(|o| holds_our_statusline(o, "subagentStatusLine"))
+    {
+        root.remove("subagentStatusLine");
+    }
 
     root.set(
         "hooks",
@@ -1396,18 +1392,27 @@ pub fn merge_claude_settings(
     ))
 }
 
-/// Sets or keeps one statusline key, matching `applyStatusline`: replaces
+/// Whether `key` in `settings` holds a statusline that Sieve wrote.
+fn holds_our_statusline(settings: &OJson, key: &str) -> bool {
+    settings
+        .get(key)
+        .and_then(|v| v.get("command"))
+        .and_then(OJson::as_str)
+        .is_some_and(statusline_is_ours)
+}
+
+/// Sets or keeps the `statusLine` key, matching `applyStatusline`: replaces
 /// an absent or already-ours value; keeps a foreign value untouched and
 /// queues a warning; `--no-statusline` deletes an owned value instead of
 /// setting it, and still warns when a foreign value blocked the delete.
 fn apply_statusline(
     root: &mut OMap,
-    key: &str,
     existing: Option<&OJson>,
     wanted: &OJson,
     no_statusline: bool,
     warnings: &mut Vec<String>,
 ) {
+    let key = "statusLine";
     // Any truthy value that is not its own statusline is foreign
     // (even a bare string).
     let truthy = existing.is_some_and(|v| match v {
@@ -1422,7 +1427,7 @@ fn apply_statusline(
             .is_some_and(statusline_is_ours);
     if no_statusline {
         if current_is_foreign {
-            warnings.push(statusline_warning(key));
+            warnings.push(statusline_warning());
             if let Some(v) = existing {
                 root.set(key, v.clone());
             }
@@ -1432,7 +1437,7 @@ fn apply_statusline(
         return;
     }
     if current_is_foreign {
-        warnings.push(statusline_warning(key));
+        warnings.push(statusline_warning());
         if let Some(v) = existing {
             root.set(key, v.clone());
         }
@@ -1441,15 +1446,11 @@ fn apply_statusline(
     }
 }
 
-fn statusline_warning(key: &str) -> String {
-    if key == "statusLine" {
-        format!(
-            "Existing statusLine left untouched (a session allows only one). To use Sieve, point it at `{}`.",
-            names::statusline_command()
-        )
-    } else {
-        "Existing subagentStatusLine left untouched.".to_string()
-    }
+fn statusline_warning() -> String {
+    format!(
+        "Existing statusLine left untouched (a session allows only one). To use Sieve, point it at `{}`.",
+        names::statusline_command()
+    )
 }
 
 /// The `~/.claude/settings.json` mirror `sieve init` merges into when
@@ -1720,13 +1721,7 @@ pub fn strip_claude_settings(path: &Path, apply: bool) -> io::Result<Retract> {
     let mut root = OMap::from_existing(Some(&oj));
 
     for key in ["statusLine", "subagentStatusLine"] {
-        let is_ours = oj
-            .get(key)
-            .and_then(|v| v.get("command"))
-            .and_then(OJson::as_str)
-            .map(statusline_is_ours)
-            .unwrap_or(false);
-        if is_ours {
+        if holds_our_statusline(&oj, key) {
             root.remove(key);
         }
     }

@@ -52,17 +52,25 @@ cannot prove stays Inferred. Swift, PHP, R and the breadth-tier languages
 other than Rust and C# have no exact links.
 
 For TypeScript and JavaScript, Sieve links imports across files with exact
-results for relative imports. These cover named imports, aliased imports
+results. An import can be relative, a `paths` or `baseUrl` name of the nearest
+`tsconfig.json`, an `imports` name of `package.json`, or a package of your
+workspace. These cover named imports, aliased imports
 (`{ a as b }`), namespace imports (`* as ns` with `ns.fn()`) and default imports.
 They also cover barrel re-exports: `export { x } from`, `export *`, default
-re-exports and `export * as ns`. ADR 0005 and ADR 0006 hold the rules.
+re-exports, `export * as ns` and `export { x }`. ADR 0005 and ADR 0006 hold the rules.
+
+A JSX tag is an exact link to its component. The component can be a function,
+a class, or a wrapped one: `memo`, `forwardRef`, `styled`, `lazy`, `connect`,
+a function with a name like `withRouter`, or any call that takes a function with
+JSX in it. A component that the code gets as
+a parameter (`({ icon: Icon }) => <Icon />`) gets no link.
 
 Sieve marks a Rust, Python, Go, Java, C# or Kotlin call Extracted only when it proves one target. See
 [Concepts](concepts.md#exact-links) and ADR 0007.
 
 The scope of each language:
 
-- Rust: a free function in the same file or the same crate (through the module tree and `use`), a function in another workspace crate, and `Type::f()` and `Self::f()` calls. A method call `x.f()` is exact when Sieve finds the type of `x`: from a written type, a call result, a field, a pattern, a closure parameter or a chain. Calls in the arguments of common macros such as `assert_eq!` count too. A `use` of another crate can bring a trait that takes the call. To know, Sieve reads the crate source that Cargo keeps on your machine, in the version of your `Cargo.lock`. With no lock file or no source, such a call is a guess. In a folder with no `Cargo.toml`, only a plain call and `self.f()` can be exact.
+- Rust: a free function in the same file or the same crate (through the module tree and `use`), a function in another workspace crate, and `Type::f()` and `Self::f()` calls. A method call `x.f()` is exact when Sieve finds the type of `x`: from a written type, a call result, a field, a pattern, a closure parameter or a chain. Calls in the arguments of common macros such as `assert_eq!` count too. A `use` of another crate can bring a trait that takes the call. To know, Sieve reads the crate source that Cargo keeps on your machine, in the version of your `Cargo.lock`. With no lock file or no source, such a call is a guess. When no `Cargo.toml` covers a file, only a call to code in the same file can be exact. A method that comes from a trait, or stands behind a `cfg`, is then a guess, because another file can give the type a method with the same name.
 - Python: a name with one binding in the same file, and an import chain to one definition in another file (`import`, `from ... import`, relative imports and `__init__.py` re-exports).
 - Go: a call whose scope has one binding in the same file, `pkg.F()` calls through imports and `go.mod`, and receiver types written in the code.
 - Java: bare calls, `this` and `super` calls, static calls through imports, typed receivers and `new`.
@@ -105,8 +113,9 @@ that the proof does not cover, a call on an anonymous object, a local function o
 and any call in a `.kts` file. A repo with generated sources can stop more calls.
 A parse-error file adds text facts only.
 
-Sieve does not link these TypeScript and JavaScript cases as exact: non-relative package specifiers,
-`paths` aliases, CommonJS, `export =`, and JavaScript barrel files for re-export
+Sieve does not link these TypeScript and JavaScript cases as exact: a package outside the repo,
+a workspace package whose `exports` name only built files, an alias that only a bundler config holds,
+a member of an object (`Icons.spinner`, `Form.Item`), CommonJS, `export =`, and JavaScript barrel files for re-export
 records. Do not treat these links as exact.
 
 ## Rename

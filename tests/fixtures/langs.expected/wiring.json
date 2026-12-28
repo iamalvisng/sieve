@@ -2,7 +2,7 @@
   "meta": {
     "version": 1,
     "nodeCount": 276,
-    "edgeCount": 166,
+    "edgeCount": 167,
     "languages": [
       "c",
       "c_sharp",
@@ -4837,11 +4837,17 @@
       "source": "rust/rich.rs#scaled",
       "target": "rust/rich.rs#new",
       "relation": "calls",
-      "confidence": "inferred"
+      "confidence": "extracted"
     },
     {
       "source": "rust/rich.rs#total",
       "target": "rust/rich.rs#new",
+      "relation": "calls",
+      "confidence": "extracted"
+    },
+    {
+      "source": "rust/rich.rs#total",
+      "target": "rust/rich.rs#area~2",
       "relation": "calls",
       "confidence": "inferred"
     },
