@@ -153,6 +153,32 @@ the package. The same holds for some links of chakra-ui. A tag that names a
 parameter (`({ icon: Icon }) => <Icon />`) has no fixed target, so the table
 does not count it.
 
+The table counts only the links that were new in 0.2.14. Older versions already
+had wrong links on these repos, and the next section counts them.
+
+### TypeScript and JavaScript calls
+
+The same two scripts check each exact link, new and old. In 0.2.15 and before, a
+function that calls its own parameter `save` had an exact link to another
+function `save` of the file. Now the nearest declaration of the name decides.
+
+| Repos | Right, 0.2.15 | Right now | Wrong, 0.2.15 | Wrong now |
+|---|---|---|---|---|
+| The 12 repos above | 131,662 | 132,896 | 99 | 0 |
+| vuejs/core | 6,530 | 6,888 | 19 | 0 |
+| eslint | 3,265 | 3,497 | 17 | 0 |
+| prettier | 4,272 | 4,340 | 44 | 22 |
+
+The last three repos were not seen before their one check. "Wrong" means that the
+compiler does not confirm the link. Of the 22 on prettier, 17 go to the source of
+a function where the compiler names its `.d.ts` file, 4 stand in Flow type syntax
+that the compiler cannot read, and 1 is a wrong link of a method call. On eslint,
+7 right links are guesses now, because the value of the variable is not plainly
+one function.
+
+An earlier check on trpc, nest and webpack found three faults, which are fixed. It also
+found 14 wrong links of method calls `x.f()` in about 44,400 exact links. These are still wrong.
+
 ### Links from the same-file name rule
 
 Before the fix, the same-file name rule gave wrong Extracted links:

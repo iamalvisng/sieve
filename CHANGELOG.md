@@ -5,6 +5,21 @@ All notable changes to this project are in this file.
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.16] - 2026-12-29
+
+This release removes wrong exact links from TypeScript and JavaScript answers.
+
+After the update, restart your agents. You do not need to run `sieve build`: the first query after the update reads your files again.
+
+### Fixed
+
+- In TypeScript and JavaScript, `sieve callers` and `sieve impact` no longer show an exact caller that calls something else. When a function calls its own parameter or local value (`function run(save) { save() }`), that call counted as an exact call of any function `save` in the same file. Now the nearest declaration of the name decides. Such a call shows as a guess, or not at all. On 12 public repos, 99 wrong exact links are gone, 1,234 more right ones are found, and 4,597 wrong guesses are gone.
+- A function that is passed by name (`on(save)`) links to the nearest `save`, also when that is a local function.
+
+### Correction to 0.2.14
+
+- The check of the React links counted only the links that were new in 0.2.14. It did not count wrong links that earlier versions already had: the 99 links above.
+
 ## [0.2.15] - 2026-12-28
 
 This release keeps your index right when an old and a new version of Sieve run at the same time, as in a session that was open during an update.

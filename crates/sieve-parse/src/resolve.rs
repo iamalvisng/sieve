@@ -163,17 +163,24 @@ fn link(
         .iter()
         .filter_map(|raw_edge| resolve_one(raw_edge, &idx, go_modules))
         .collect();
-    // The set borrows the edge text, so no key clones a string. The first
-    // edge of each (source, relation, target) stays, in resolve order.
-    let mut seen: HashSet<(&str, &'static str, &str)> = HashSet::with_capacity(all.len());
-    let keep: Vec<bool> = all
-        .iter()
-        .map(|e| seen.insert((e.source.as_str(), e.relation.as_str(), e.target.as_str())))
-        .collect();
-    let mut keep = keep.into_iter();
+    // The map borrows the edge text, so no key clones a string. The first
+    // edge of each (source, relation, target) stays, in resolve order. In a
+    // TS or JS file, one exact edge makes it exact.
+    let mut first: HashMap<(&str, &'static str, &str), usize> = HashMap::with_capacity(all.len());
+    let mut keep: Vec<Option<Confidence>> = Vec::with_capacity(all.len());
+    for (at, e) in all.iter().enumerate() {
+        let key = (e.source.as_str(), e.relation.as_str(), e.target.as_str());
+        let kept = *first.entry(key).or_insert(at);
+        keep.push((kept == at).then_some(e.confidence));
+        let better = keep[kept] != Some(e.confidence) && e.confidence == Confidence::Extracted;
+        if kept != at && better && is_ts_file(e.source.split('#').next().unwrap_or("")) {
+            keep[kept] = Some(e.confidence);
+        }
+    }
     let mut out: Vec<Edge> = all
         .into_iter()
-        .filter(|_| keep.next().unwrap_or(false))
+        .zip(keep)
+        .filter_map(|(edge, kept)| kept.map(|confidence| Edge { confidence, ..edge }))
         .collect();
     idx.rust.add_links(&mut out);
     out
@@ -710,11 +717,21 @@ fn resolve_calls(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
             confidence: Confidence::Extracted,
         });
     }
+    let ts = is_ts_file(&raw.file);
+    if let Some(target) = raw.target_id.as_ref().filter(|_| ts) {
+        return idx.node_ids.contains(target.as_str()).then(|| Edge {
+            source: raw.source.clone(),
+            target: target.clone(),
+            relation: Relation::Calls,
+            confidence: Confidence::Extracted,
+        });
+    }
     let kinds = raw.kinds.clone().unwrap_or_else(|| bare_kinds(&raw.file));
     if let Some((target, mut confidence)) = resolve_name(&raw.file, name, &kinds, idx) {
         // Only the proof gives Extracted for a `.rs`,
-        // `.java`, `.kt` or `.cs` call.
-        if raw.file.ends_with(".rs")
+        // `.java`, `.kt`, `.cs`, `.ts` or `.js` call.
+        if ts
+            || raw.file.ends_with(".rs")
             || is_python_file(&raw.file)
             || is_go_file(&raw.file)
             || is_java_file(&raw.file)
@@ -1508,6 +1525,10 @@ fn file_info(path: &str) -> FileInfo {
     })
 }
 
+fn is_ts_file(path: &str) -> bool {
+    family(path) == Some("typescript") || crate::container::container_lang_of(path).is_some()
+}
+
 /// Reports whether `path`'s grammar is Python.
 fn is_python_file(path: &str) -> bool {
     file_info(path).grammar == Some("python")
@@ -2146,21 +2167,16 @@ mod tests {
     }
 
     #[test]
-    fn dedupe_keeps_the_first_confidence() {
-        let nodes = vec![
-            node("a.ts#f", "f", Kind::Function, "a.ts", None),
-            node("b.ts#f", "f", Kind::Function, "b.ts", None),
-        ];
-        // Same-file first: extracted. A later raw edge with the same key
-        // would resolve differently, but dedupe keeps the first.
-        let raw = vec![
-            call_edge("a.ts#caller", "a.ts", "f"),
-            call_edge("a.ts#caller", "a.ts", "f"),
-        ];
-        let edges = resolve_edges(&nodes, &raw);
-        assert_eq!(edges.len(), 1);
-        assert_eq!(edges[0].confidence, Confidence::Extracted);
-        assert_eq!(edges[0].target, "a.ts#f");
+    fn dedupe_keeps_one_edge_and_the_exact_confidence() {
+        let nodes = vec![node("a.ts#f", "f", Kind::Function, "a.ts", None)];
+        let guess = call_edge("a.ts#caller", "a.ts", "f");
+        let mut exact = guess.clone();
+        exact.target_id = Some("a.ts#f".to_string());
+        for raw in [[guess.clone(), exact.clone()], [exact, guess]] {
+            let edges = resolve_edges(&nodes, &raw);
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].confidence, Confidence::Extracted);
+        }
     }
 
     #[test]
@@ -3153,7 +3169,10 @@ mod xfile_tests {
     #[test]
     fn test_value_arg_inner_binding_never_links_to_the_outer_function() {
         let src = "function helper() {}\nexport function run(items: number[]) { const helper = (x: number) => x; return items.map(helper); }\n";
-        assert_eq!(main_call(&[("main.ts", src)]), None);
+        assert_eq!(
+            main_call(&[("main.ts", src)]),
+            hit("main.ts#run.helper", Confidence::Extracted)
+        );
         let cb = "function helper() {}\nexport function run(xs: number[][]) { return xs.map((helper) => [1].map(helper)); }\n";
         assert_eq!(main_call(&[("main.ts", cb)]), None);
     }
@@ -3163,5 +3182,181 @@ mod xfile_tests {
         // `helper` is not imported here: a repo-wide name match is only Inferred.
         let src = "export function run(items: number[]) { return items.map(helper); }\n";
         assert_eq!(main_call(&[LIB, ("main.ts", src)]), None);
+    }
+
+    fn plain_links(path: &str, src: &str) -> Vec<(String, String, Confidence)> {
+        let mut extractor = Extractor::new().expect("build extractor");
+        let (mut nodes, raw) = extractor.extract_file(path, src, "typescript");
+        nodes.push(file_node(path));
+        resolve_edges(&nodes, &raw)
+            .into_iter()
+            .filter(|e| e.relation == Relation::Calls)
+            .map(|e| {
+                let id = |s: String| {
+                    s.trim_start_matches(path)
+                        .trim_start_matches('#')
+                        .to_string()
+                };
+                (id(e.source), id(e.target), e.confidence)
+            })
+            .collect()
+    }
+
+    fn link_to(source: &str, target: &str, confidence: Confidence) -> (String, String, Confidence) {
+        (source.to_string(), target.to_string(), confidence)
+    }
+
+    #[test]
+    fn a_call_of_a_parameter_or_a_local_value_is_never_exact() {
+        for body in [
+            "function use(save: () => void) { save(); }",
+            "function use({ save }: P) { save(); }",
+            "const use = ({ save }: P) => save();",
+            "function use({ on: { save } }: P) { const go = () => 1; save(); }",
+            "function use() { const save = make(); save(); }",
+            "function use() { const { save } = make(); save(); }",
+            "function use(xs: F[]) { for (const save of xs) save(); }",
+            "function use() { try { a; } catch (save) { save(); } }",
+            "function use(a: boolean) { if (a) { var save = make(); } save(); }",
+        ] {
+            let src = format!("function outer() {{ const save = () => 1; }}\n{body}\n");
+            assert_eq!(
+                plain_links("a.ts", &src),
+                vec![link_to("use", "outer.save", Confidence::Inferred)],
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_no_scope_declares_is_a_guess() {
+        let src = "function outer() { const save = () => 1; }\nfunction use() { save(); }\n";
+        assert_eq!(
+            plain_links("a.ts", src),
+            vec![link_to("use", "outer.save", Confidence::Inferred)]
+        );
+    }
+
+    #[test]
+    fn a_local_name_gives_no_guess_in_another_file() {
+        let lib = ("lib.ts", "export function save() {}\n");
+        let main = |body: &str| main_call(&[lib, ("main.ts", body)]);
+        assert_eq!(
+            main("export function run() { save(); }\n"),
+            hit("lib.ts#save", Confidence::Inferred)
+        );
+        assert_eq!(main("export function run(save: F) { save(); }\n"), None);
+        assert_eq!(
+            main("export function run() { const [a, save] = use(); save(); }\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_name_from_require_keeps_the_guess() {
+        let lib = ("lib.js", "export function save() {}\n");
+        let mut sources = Vec::new();
+        for line in [
+            "const { save } = require(\"./lib\");",
+            "const save = require(\"./lib\").save;",
+            "var { save } = require(\"./lib\");",
+            "const { save } = await import(\"./lib\");",
+        ] {
+            sources.push(format!("{line}\nfunction run() {{ save(); }}\n"));
+            sources.push(format!("async function run() {{ {line} save(); }}\n"));
+        }
+        for src in &sources {
+            assert_eq!(
+                main_call(&[lib, ("main.ts", src.as_str())]),
+                hit("lib.js#save", Confidence::Inferred),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_in_a_with_block_is_a_guess() {
+        let src = "function save() {}\nfunction use(o) { with (o) { save(); } }\n";
+        assert_eq!(
+            plain_links("a.js", src),
+            vec![link_to("use", "save", Confidence::Inferred)]
+        );
+    }
+
+    #[test]
+    fn a_decorator_of_a_parameter_binds_no_name() {
+        let src = "const token = () => 1;\nclass A { constructor(@Inject(token()) x: X) {} }\n";
+        assert_eq!(
+            plain_links("a.ts", src),
+            vec![link_to("A.constructor", "token", Confidence::Extracted)]
+        );
+    }
+
+    #[test]
+    fn the_nearest_function_of_the_name_gets_the_exact_link() {
+        let src = "function save() {}\nfunction one() {\n  const save = () => 1;\n  save();\n  on(save);\n}\nfunction two() {\n  function save() {}\n  return () => save();\n}\nfunction three() { save(); }\nexport const four = () => { on(save); };\n";
+        assert_eq!(
+            plain_links("a.ts", src),
+            vec![
+                link_to("one", "one.save", Confidence::Extracted),
+                link_to("two", "two.save", Confidence::Extracted),
+                link_to("three", "save", Confidence::Extracted),
+                link_to("four", "save", Confidence::Extracted),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_functions_of_one_name_on_one_line_prove_nothing() {
+        let src = "function a(){function e(){} e()} function b(){function e(){} e()}\n";
+        assert_eq!(plain_links("a.js", src), vec![]);
+    }
+
+    #[test]
+    fn a_function_expression_that_calls_itself_links_to_its_variable() {
+        let src = "const save = function save() { save(); };\nfunction save2() {}\n";
+        assert_eq!(
+            plain_links("a.ts", src),
+            vec![link_to("save", "save", Confidence::Extracted)]
+        );
+    }
+
+    #[test]
+    fn a_var_function_in_a_block_binds_in_the_whole_function() {
+        let one = "function use(a) { if (a) { var save = function () {}; } save(); }\n";
+        assert_eq!(
+            plain_links("a.js", one),
+            vec![link_to("use", "use.save", Confidence::Extracted)]
+        );
+    }
+
+    #[test]
+    fn two_functions_of_one_name_in_one_scope_give_no_exact_link() {
+        for src in [
+            "function use(a) {\n  if (a) { var save = function () {}; }\n  else { var save = function () {}; }\n  save();\n}\n",
+            "function use() {\n  function save() {}\n  function save() {}\n  save();\n}\n",
+        ] {
+            assert!(
+                plain_links("a.js", src)
+                    .iter()
+                    .all(|link| link.2 == Confidence::Inferred),
+                "{src}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_function_expression_name_binds_only_inside_itself() {
+        let src = "function save() {}\non(function save() { save(); });\nsave();\n";
+        assert_eq!(
+            plain_links("a.ts", src),
+            vec![link_to("", "save", Confidence::Extracted)]
+        );
+    }
+
+    #[test]
+    fn the_class_of_an_object_is_no_function() {
+        let src = "class A { constructor() {} run() { on(this.constructor); } }\n";
+        assert_eq!(plain_links("a.ts", src), vec![]);
     }
 }

@@ -10,6 +10,7 @@ use tree_sitter::{Node as TsNode, Parser};
 use sieve_core::{span, Kind, Node, Origin, Relation, SummaryState};
 
 use crate::bindings::{collect_bindings, FileBindings};
+use crate::ts_bind::{Bound, Scopes};
 
 /// The char cap for a symbol's collapsed `body_text`.
 pub const MAX_BODY_CHARS: usize = 5000;
@@ -1098,6 +1099,8 @@ impl Extractor {
             is_python,
             py: Default::default(),
             jsx_locals: Default::default(),
+            plain_calls: Default::default(),
+            scopes: Default::default(),
             go: (lang == "go" && !crate::go_tree::go_skipped(path))
                 .then(|| crate::go_tree::GoFile::new(tree.root_node(), source)),
             java: (lang == "java")
@@ -1139,6 +1142,7 @@ impl Extractor {
                     .map(|n| n.id.clone());
                 edge.name = None;
             }
+            link_plain_calls(&file, &out, &mut edges);
         }
         if is_python {
             edges.push(
@@ -1162,6 +1166,55 @@ impl Extractor {
         resolve_kt_defs(&out, &mut edges);
         (out, edges)
     }
+}
+
+fn link_plain_calls(file: &FileCtx, nodes: &[Node], edges: &mut Vec<RawEdge>) {
+    let mut functions: HashMap<(&str, u32), Option<&str>> = HashMap::new();
+    for n in nodes.iter().filter(|n| n.kind == Kind::Function) {
+        if let Some((line, _)) = parse_span(&n.span) {
+            functions
+                .entry((&n.name, line))
+                .and_modify(|id| *id = None)
+                .or_insert(Some(&n.id));
+        }
+    }
+    let in_file: HashSet<&str> = functions.keys().map(|(name, _)| *name).collect();
+    let mut dead: HashSet<usize> = HashSet::new();
+    let mut scopes = file.scopes.borrow_mut();
+    for (at, bytes) in file.plain_calls.borrow().iter() {
+        let edge = &mut edges[*at];
+        let Some(name) = edge.name.as_deref() else {
+            continue;
+        };
+        let Some(node) = file.root.descendant_for_byte_range(bytes.start, bytes.end) else {
+            continue;
+        };
+        let above = crate::deep::above(file.root, node);
+        match scopes.nearest(&above, name, file.source) {
+            None | Some(Bound::Module | Bound::Unknown) => {}
+            Some(Bound::Function(line) | Bound::Value(line)) => {
+                match functions.get(&(name, line)) {
+                    Some(id) => edge.target_id = id.map(str::to_string),
+                    None if in_file.contains(name) => {}
+                    None => edge.name = None,
+                }
+            }
+            Some(Bound::Other) if in_file.contains(name) => {}
+            Some(Bound::Other) => edge.name = None,
+        }
+        let can_link = match edge.by_value {
+            true => edge.target_id.is_some() || edge.specifier.is_some(),
+            false => edge.target_id.is_some() || edge.name.is_some(),
+        };
+        if !can_link {
+            dead.insert(*at);
+        }
+    }
+    let mut at = 0;
+    edges.retain(|_| {
+        at += 1;
+        !dead.contains(&(at - 1))
+    });
 }
 
 /// Turns each `PyRec::Def` into `PyRec::SameFile` with the id of the node
@@ -1339,6 +1392,8 @@ struct FileCtx<'a> {
     /// JSX edges with a local target: the index of the raw edge, and the
     /// start line of the declaration.
     jsx_locals: std::cell::RefCell<Vec<(usize, u32)>>,
+    plain_calls: std::cell::RefCell<Vec<(usize, std::ops::Range<usize>)>>,
+    scopes: std::cell::RefCell<Scopes>,
 }
 
 /// The mutable collectors a walk writes into: minted ids, symbol nodes,
@@ -1509,6 +1564,11 @@ fn walk(node: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
                     .java
                     .as_ref()
                     .and_then(|j| j.call_rec(file.root, node, &name, arg_count, source));
+                if specifier.is_none() && !via_member && matches!(lang, "typescript" | "tsx") {
+                    file.plain_calls
+                        .borrow_mut()
+                        .push((sink.edges.len(), node.byte_range()));
+                }
                 sink.edges.push(RawEdge {
                     source: ctx.parent_id.clone(),
                     relation: Relation::Calls,
@@ -1542,6 +1602,11 @@ fn walk(node: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
         emit_py_refs(node, ctx, file, sink);
     }
     if let Some(edge) = value_arg_edge(node, ctx, file) {
+        if edge.specifier.is_none() && !edge.via_member {
+            file.plain_calls
+                .borrow_mut()
+                .push((sink.edges.len(), node.byte_range()));
+        }
         sink.edges.push(edge);
     }
     if matches!(
@@ -1659,8 +1724,7 @@ fn emit_py_refs(call: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
 /// The `calls` edge for a TS or JS function passed as a call argument
 /// (`items.map(helper)`, `on(ev, this.handle)`). It carries the same
 /// specifier, receiver and shadow data as a call of the same name, and sets
-/// `by_value`, so resolution keeps only an exact link. A name that a
-/// parameter, a local or a callback binds gives no edge.
+/// `by_value`, so resolution keeps only an exact link.
 fn value_arg_edge(node: TsNode, ctx: &Ctx, file: &FileCtx) -> Option<RawEdge> {
     if !matches!(ctx.lang, "typescript" | "tsx") {
         return None;
@@ -1673,14 +1737,14 @@ fn value_arg_edge(node: TsNode, ctx: &Ctx, file: &FileCtx) -> Option<RawEdge> {
         "identifier" => (text(node)?, false, None),
         "member_expression" => {
             let name = text(node.child_by_field_name("property")?)?;
+            if name == "constructor" {
+                return None;
+            }
             let receiver = ts_receiver(node.child_by_field_name("object")?, source);
             (name, true, receiver)
         }
         _ => return None,
     };
-    if !via_member && (ctx.shadowed.contains(&name) || ctx.callback_shadowed.contains(&name)) {
-        return None;
-    }
     let (specifier, import_name, ns_export) =
         match call_import_specifier(&name, via_member, receiver.as_deref(), ctx) {
             Some((specifier, import_name, ns)) => (Some(specifier), import_name, ns),
@@ -1743,9 +1807,10 @@ fn jsx_edge(node: TsNode, ctx: &Ctx, file: &FileCtx) -> Option<(RawEdge, Option<
     if member.is_none() && local.starts_with(|c: char| c.is_lowercase()) {
         return None;
     }
-    let line = match binding_above(&crate::deep::above(file.root, tag), &local, source) {
-        Binding::Top => None,
-        Binding::Def(line) if member.is_none() => Some(line),
+    let above = crate::deep::above(file.root, tag);
+    let line = match file.scopes.borrow_mut().inner(&above, &local, source) {
+        None => None,
+        Some(Bound::Function(line)) if member.is_none() => Some(line),
         _ => return None,
     };
     let name = member.clone().unwrap_or_else(|| local.clone());
@@ -1789,114 +1854,8 @@ fn jsx_edge(node: TsNode, ctx: &Ctx, file: &FileCtx) -> Option<(RawEdge, Option<
 /// The kinds that a JSX tag can name.
 pub(crate) const COMPONENT_KINDS: [Kind; 2] = [Kind::Function, Kind::Class];
 
-/// What binds a name at one place in a TS or JS file.
-enum Binding {
-    /// An import or a declaration at the top level, or nothing.
-    Top,
-    /// A function or a class in an enclosing block, by its start line.
-    Def(u32),
-    /// A parameter, or a local value that is no function.
-    Other,
-}
-
-/// Reports whether the binding pattern `pattern` binds `name`. A type and a
-/// default value in the pattern bind nothing.
-fn pattern_binds(pattern: TsNode, name: &str, source: &str) -> bool {
-    let mut stack = vec![pattern];
-    while let Some(n) = stack.pop() {
-        if n.kind() == "type_annotation" {
-            continue;
-        }
-        if matches!(
-            n.kind(),
-            "identifier" | "shorthand_property_identifier_pattern"
-        ) && n.utf8_text(source.as_bytes()) == Ok(name)
-        {
-            return true;
-        }
-        let value = match n.kind() {
-            "required_parameter" | "optional_parameter" => n.child_by_field_name("value"),
-            "assignment_pattern" | "object_assignment_pattern" => n.child_by_field_name("right"),
-            _ => None,
-        };
-        let mut cursor = n.walk();
-        stack.extend(n.named_children(&mut cursor).filter(|c| Some(*c) != value));
-    }
-    false
-}
-
-/// Finds what binds `name` below the nodes `above`, the nearest first: the
-/// nearest scope wins, as in the language.
-fn binding_above(above: &[TsNode], name: &str, source: &str) -> Binding {
-    let is_name = |n: TsNode| n.utf8_text(source.as_bytes()) == Ok(name);
-    let binds = |pattern: TsNode| pattern_binds(pattern, name, source);
-    for &scope in above {
-        let head = match scope.kind() {
-            "program" => return Binding::Top,
-            "for_in_statement" => scope.child_by_field_name("left"),
-            "catch_clause" => scope.child_by_field_name("parameter"),
-            kind if is_function_boundary(kind) || kind == "generator_function" => scope
-                .child_by_field_name("parameters")
-                .or_else(|| scope.child_by_field_name("parameter")),
-            _ => None,
-        };
-        if head.is_some_and(binds) {
-            return Binding::Other;
-        }
-        // A named function or class expression binds its name inside itself.
-        let own = matches!(
-            scope.kind(),
-            "function_expression" | "function" | "generator_function" | "class"
-        );
-        if own && scope.child_by_field_name("name").is_some_and(is_name) {
-            return Binding::Other;
-        }
-        if !matches!(
-            scope.kind(),
-            "statement_block" | "for_statement" | "switch_case" | "switch_default" | "switch_body"
-        ) {
-            continue;
-        }
-        let mut cursor = scope.walk();
-        for stmt in scope.named_children(&mut cursor) {
-            match stmt.kind() {
-                "function_declaration"
-                | "generator_function_declaration"
-                | "class_declaration"
-                | "abstract_class_declaration" => {
-                    if stmt.child_by_field_name("name").is_some_and(is_name) {
-                        return Binding::Def(stmt.start_position().row as u32 + 1);
-                    }
-                }
-                "enum_declaration" => {
-                    if stmt.child_by_field_name("name").is_some_and(is_name) {
-                        return Binding::Other;
-                    }
-                }
-                "lexical_declaration" | "variable_declaration" => {
-                    let mut dc = stmt.walk();
-                    for declarator in stmt.named_children(&mut dc) {
-                        let Some(pattern) = declarator.child_by_field_name("name") else {
-                            continue;
-                        };
-                        if !binds(pattern) {
-                            continue;
-                        }
-                        let is_function = declarator
-                            .child_by_field_name("value")
-                            .is_some_and(|v| FUNCTION_VALUE_TYPES.contains(&v.kind()));
-                        return if is_function && is_name(pattern) {
-                            Binding::Def(declarator.start_position().row as u32 + 1)
-                        } else {
-                            Binding::Other
-                        };
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-    Binding::Top
+pub(crate) fn is_function_value(node: TsNode) -> bool {
+    FUNCTION_VALUE_TYPES.contains(&node.kind())
 }
 
 /// Functions that take a component and give a component.
@@ -5890,13 +5849,17 @@ mod tests {
     #[test]
     fn test_xfile2_destructured_local_shadows_alias() {
         let src = "import { area as a } from \"./m\";\nexport function run(o: any) { const { a } = o; a(); }\n";
-        assert_eq!(call_of(&ts_edges(src), "a"), (None, None));
+        let edges = ts_edges(src);
+        let mut calls = edges.iter().filter(|e| e.relation == Relation::Calls);
+        assert!(calls.all(|e| e.name.is_none() && e.specifier.is_none() && e.target_id.is_none()));
     }
 
     #[test]
     fn test_xfile2_top_level_for_of_shadows_alias() {
         let src = "import { area as a } from \"./m\";\nconst xs: Array<() => void> = [];\nfor (const a of xs) { a(); }\n";
-        assert_eq!(call_of(&ts_edges(src), "a"), (None, None));
+        let edges = ts_edges(src);
+        let mut calls = edges.iter().filter(|e| e.relation == Relation::Calls);
+        assert!(calls.all(|e| e.name.is_none() && e.specifier.is_none() && e.target_id.is_none()));
     }
 
     #[test]

@@ -65,12 +65,13 @@ a function with a name like `withRouter`, or any call that takes a function with
 JSX in it. A component that the code gets as
 a parameter (`({ icon: Icon }) => <Icon />`) gets no link.
 
-Sieve marks a Rust, Python, Go, Java, C# or Kotlin call Extracted only when it proves one target. See
+Sieve marks a Rust, Python, Go, Java, C# or Kotlin call, and a plain TypeScript or JavaScript call, Extracted only when it proves one target. See
 [Concepts](concepts.md#exact-links) and ADR 0007.
 
 The scope of each language:
 
 - Rust: a free function in the same file or the same crate (through the module tree and `use`), a function in another workspace crate, and `Type::f()` and `Self::f()` calls. A method call `x.f()` is exact when Sieve finds the type of `x`: from a written type, a call result, a field, a pattern, a closure parameter or a chain. Calls in the arguments of common macros such as `assert_eq!` count too. A `use` of another crate can bring a trait that takes the call. To know, Sieve reads the crate source that Cargo keeps on your machine, in the version of your `Cargo.lock`. With no lock file or no source, such a call is a guess. When no `Cargo.toml` covers a file, only a call to code in the same file can be exact. A method that comes from a trait, or stands behind a `cfg`, is then a guess, because another file can give the type a method with the same name.
+- TypeScript and JavaScript: a plain call `f()`, and a function that is passed by name, link to the function that the nearest declaration of the name makes. A call of a parameter or of a local value is never exact. A name in another file is exact through the import.
 - Python: a name with one binding in the same file, and an import chain to one definition in another file (`import`, `from ... import`, relative imports and `__init__.py` re-exports).
 - Go: a call whose scope has one binding in the same file, `pkg.F()` calls through imports and `go.mod`, and receiver types written in the code.
 - Java: bare calls, `this` and `super` calls, static calls through imports, typed receivers and `new`.

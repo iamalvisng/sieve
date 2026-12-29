@@ -2,7 +2,8 @@
 
 Usage: python3 jsx-compare.py rows.jsonl wiring.json [old wiring.json]
 A link is right when a row on a line of its source symbol has the same target
-file and start line. A link with no such row is wrong. With the old wiring, a
+file and start line. A call of a parameter confirms no link. A link with no
+such row is wrong. With the old wiring, a
 link is new when the old one has no exact link from the same file to the same
 place, so a new id for an old link is not new. A link of the old wiring with no
 exact link between the two places now is lost. A link is not checked when the
@@ -46,7 +47,7 @@ def places(nodes, links):
 old = places(*load(sys.argv[3])) if len(sys.argv) > 3 else None
 by_target = collections.defaultdict(list)
 for r in rows:
-    if r["dst"]:
+    if r["dst"] and r["kind"] != "param":
         for line in r["starts"]:
             by_target[r["src"], r["dst"], line].append(r)
 closed = collections.defaultdict(list)
