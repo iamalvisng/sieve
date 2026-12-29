@@ -1,6 +1,7 @@
 // Oracle for JSX component uses and calls. Usage: node ts-jsx.mjs <repo> [folder...]
 // The TypeScript compiler gives the target of each JSX tag that names a
-// component (`<Button>`, `<ui.Button />`) and of each call. The script prints one JSON row
+// component (`<Button>`, `<ui.Button />`) and of each call, also a tagged
+// template (html`..`). The script prints one JSON row
 // per site: {src, line, form, tag, spec, kind, dst, name, starts}.
 // form is jsx, call or arg (a name passed as a call argument).
 // spec is relative, alias, package or outside for an imported name, else local.
@@ -39,6 +40,9 @@ const base = {
   jsx: ts.JsxEmit.Preserve,
   target: ts.ScriptTarget.ESNext,
   module: ts.ModuleKind.ESNext,
+  // Each file has its own names. Without this, two plain scripts that declare
+  // the same function share one symbol, and a call goes to the first file.
+  moduleDetection: ts.ModuleDetectionKind.Force,
   moduleResolution: ts.ModuleResolutionKind.Bundler,
 };
 const configs = new Map();
@@ -186,6 +190,9 @@ function visit(node, sf) {
   if (ts.isJsxOpeningLikeElement(node)) {
     const t = node.tagName;
     if (ts.isPropertyAccessExpression(t) || (ts.isIdentifier(t) && !/^[a-z]/.test(t.text))) add("jsx", node, t, sf);
+  } else if (ts.isTaggedTemplateExpression(node)) {
+    const c = node.tag;
+    if (ts.isIdentifier(c) || ts.isPropertyAccessExpression(c)) add("call", node, c, sf);
   } else if (ts.isCallExpression(node)) {
     const c = node.expression;
     if (ts.isIdentifier(c) || ts.isPropertyAccessExpression(c)) add("call", node, c, sf);
