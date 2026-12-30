@@ -669,13 +669,23 @@ fn resolve_calls(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
             }
         }
     }
+    let ts = is_ts_file(&raw.file);
+    if let Some(target) = raw.target_id.as_ref().filter(|_| ts) {
+        return idx.node_ids.contains(target.as_str()).then(|| Edge {
+            source: raw.source.clone(),
+            target: target.clone(),
+            relation: Relation::Calls,
+            confidence: Confidence::Extracted,
+        });
+    }
     if raw.via_member {
         let recv_type = raw.recv_type.as_deref()?;
         let (target, mut confidence) =
             resolve_typed_member(&raw.file, recv_type, name, raw.arg_count, idx)?;
         // Only the proof gives Extracted for a `.py`,
-        // `.go`, `.java`, `.kt` or `.cs` call.
-        if is_python_file(&raw.file)
+        // `.go`, `.java`, `.kt`, `.cs`, `.ts` or `.js` call.
+        if ts
+            || is_python_file(&raw.file)
             || is_go_file(&raw.file)
             || is_java_file(&raw.file)
             || is_kotlin_file(&raw.file)
@@ -713,15 +723,6 @@ fn resolve_calls(raw: &RawEdge, idx: &Indexes) -> Option<Edge> {
         return Some(Edge {
             source: raw.source.clone(),
             target,
-            relation: Relation::Calls,
-            confidence: Confidence::Extracted,
-        });
-    }
-    let ts = is_ts_file(&raw.file);
-    if let Some(target) = raw.target_id.as_ref().filter(|_| ts) {
-        return idx.node_ids.contains(target.as_str()).then(|| Edge {
-            source: raw.source.clone(),
-            target: target.clone(),
             relation: Relation::Calls,
             confidence: Confidence::Extracted,
         });
@@ -3302,6 +3303,32 @@ mod xfile_tests {
                 link_to("two", "two.save", Confidence::Extracted),
                 link_to("three", "save", Confidence::Extracted),
                 link_to("four", "save", Confidence::Extracted),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_method_call_is_exact_only_to_the_class_of_its_receiver() {
+        let src = "class A {\n  static load(c) {\n    const a = new A();\n    a.load(c);\n    on(a.stop);\n  }\n  load(c) {}\n  stop() {}\n}\nclass B {\n  run(a: A) { a.stop(); }\n  test(a: A) { if (a instanceof B) a.stop(); }\n  miss() { this.stop(); }\n}\n";
+        assert_eq!(
+            plain_links("a.ts", src),
+            vec![
+                link_to("A.load", "A.load~2", Confidence::Extracted),
+                link_to("A.load", "A.stop", Confidence::Extracted),
+                link_to("B.run", "A.stop", Confidence::Extracted),
+                link_to("B.test", "A.stop", Confidence::Inferred),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_method_call_finds_its_class_when_two_classes_stand_on_one_line() {
+        let src = "class a{f(){}g(){this.f()}}class b{f(){}g(){this.f()}}\n";
+        assert_eq!(
+            plain_links("a.js", src),
+            vec![
+                link_to("a.g", "a.f", Confidence::Extracted),
+                link_to("b.g", "b.f", Confidence::Extracted),
             ]
         );
     }

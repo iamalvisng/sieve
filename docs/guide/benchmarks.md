@@ -172,12 +172,40 @@ function `save` of the file. Now the nearest declaration of the name decides.
 The last three repos were not seen before their one check. "Wrong" means that the
 compiler does not confirm the link. Of the 22 on prettier, 17 go to the source of
 a function where the compiler names its `.d.ts` file, 4 stand in Flow type syntax
-that the compiler cannot read, and 1 is a wrong link of a method call. On eslint,
+that the compiler cannot read, and 1 was a wrong link of a method call. On eslint,
 7 right links are guesses now, because the value of the variable is not plainly
 one function.
 
 An earlier check on trpc, nest and webpack found three faults, which are fixed. It also
-found 14 wrong links of method calls `x.f()` in about 44,400 exact links. These are still wrong.
+found 14 wrong links of method calls `x.f()` in about 44,400 exact links. The next table
+shows them fixed.
+
+A method call `x.f()` had an exact link when the name of the class matched. Now the file
+itself must prove the class of `x`. The table compares 0.2.16 with the new rule. "Lost" is a
+right exact link that is a guess now.
+
+| Repo | Right, 0.2.16 | Right now | Lost | Wrong method links, 0.2.16 | Now |
+|---|---|---|---|---|---|
+| The 12 repos above | 132,896 | 133,207 | 0 | 0 | 0 |
+| webpack | 30,886 | 31,063 | 5 | 13 | 0 |
+| nest | 8,455 | 8,629 | 0 | 2 | 0 |
+| prettier | 4,340 | 4,352 | 4 | 1 | 0 |
+| vuejs/core | 6,888 | 6,886 | 2 | 0 | 0 |
+| eslint | 3,497 | 3,519 | 0 | 0 | 0 |
+| trpc | 5,040 | 5,041 | 0 | 0 | 0 |
+| pixijs | 3,337 | 3,359 | 0 | 0 | 0 |
+| typeorm | 11,568 | 11,618 | 0 | 0 | 0 |
+| three.js | 14,629 | 14,755 | 4 | 2 | 0 |
+| Leaflet | 1,169 | 1,176 | 1 | 0 | 0 |
+| fabric.js | 2,506 | 2,544 | 0 | 0 | 0 |
+| playwright | 20,532 | 20,625 | 7 | 5 | 0 |
+
+The last three repos were not seen before their one check. A first check on pixijs,
+typeorm and three.js found no wrong link, but 44 lost links on three.js. They are fixed. The
+compiler does not name a target for 5 of the exact method links (trpc 1, three.js 2,
+Leaflet 2). The code of each one was read by hand, and each link is right. The 4 lost links on three.js
+are of this kind too: they stand in a `function` that gets `this` from outside, for example
+through `.bind(this)`.
 
 ### Links from the same-file name rule
 

@@ -44,6 +44,7 @@ pub mod shell;
 pub mod stamp;
 pub mod timing;
 pub mod ts_bind;
+mod ts_member;
 mod ts_modules;
 mod ts_scope;
 mod types;

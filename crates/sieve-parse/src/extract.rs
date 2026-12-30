@@ -11,6 +11,7 @@ use sieve_core::{span, Kind, Node, Origin, Relation, SummaryState};
 
 use crate::bindings::{collect_bindings, FileBindings};
 use crate::ts_bind::{Bound, Scopes};
+use crate::ts_member::{Member, Members};
 
 /// The char cap for a symbol's collapsed `body_text`.
 pub const MAX_BODY_CHARS: usize = 5000;
@@ -1100,6 +1101,7 @@ impl Extractor {
             py: Default::default(),
             jsx_locals: Default::default(),
             plain_calls: Default::default(),
+            member_calls: Default::default(),
             scopes: Default::default(),
             go: (lang == "go" && !crate::go_tree::go_skipped(path))
                 .then(|| crate::go_tree::GoFile::new(tree.root_node(), source)),
@@ -1142,6 +1144,7 @@ impl Extractor {
                     .map(|n| n.id.clone());
                 edge.name = None;
             }
+            link_member_calls(&file, &out, &mut edges);
             link_plain_calls(&file, &out, &mut edges);
         }
         if is_python {
@@ -1215,6 +1218,50 @@ fn link_plain_calls(file: &FileCtx, nodes: &[Node], edges: &mut Vec<RawEdge>) {
         at += 1;
         !dead.contains(&(at - 1))
     });
+}
+
+fn link_member_calls(file: &FileCtx, nodes: &[Node], edges: &mut [RawEdge]) {
+    if file.member_calls.borrow().is_empty() {
+        return;
+    }
+    let methods = nodes.iter().filter(|n| n.kind == Kind::Method);
+    let mut on_line: HashMap<(&str, u32), Vec<&Node>> = HashMap::new();
+    for n in methods {
+        if let Some((line, _)) = parse_span(&n.span) {
+            on_line.entry((&n.name, line)).or_default().push(n);
+        }
+    }
+    let mut members = Members {
+        root: file.root,
+        source: file.source,
+        scopes: &mut file.scopes.borrow_mut(),
+        facts: crate::ts_member::facts(
+            file.root,
+            file.source,
+            crate::rename::is_js_path(file.path),
+        ),
+    };
+    for (at, bytes) in file.member_calls.borrow().iter() {
+        let edge = &mut edges[*at];
+        let node = file.root.descendant_for_byte_range(bytes.start, bytes.end);
+        let object = node.and_then(|n| n.child_by_field_name("object"));
+        let (Some(name), Some(object)) = (edge.name.as_deref(), object) else {
+            continue;
+        };
+        match members.find(object, name) {
+            Member::Method { line, class } => {
+                let mut same = on_line.get(&(name, line)).cloned().unwrap_or_default();
+                if same.len() > 1 {
+                    same.retain(|n| n.owner.as_ref() == Some(&class));
+                }
+                if let [one] = same.as_slice() {
+                    edge.target_id = Some(one.id.clone());
+                }
+            }
+            Member::NoMethod => edge.recv_type = None,
+            Member::Unknown => {}
+        }
+    }
 }
 
 /// Turns each `PyRec::Def` into `PyRec::SameFile` with the id of the node
@@ -1393,6 +1440,7 @@ struct FileCtx<'a> {
     /// start line of the declaration.
     jsx_locals: std::cell::RefCell<Vec<(usize, u32)>>,
     plain_calls: std::cell::RefCell<Vec<(usize, std::ops::Range<usize>)>>,
+    member_calls: std::cell::RefCell<Vec<(usize, std::ops::Range<usize>)>>,
     scopes: std::cell::RefCell<Scopes>,
 }
 
@@ -1569,6 +1617,14 @@ fn walk(node: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
                         .borrow_mut()
                         .push((sink.edges.len(), node.byte_range()));
                 }
+                let callee = node.child_by_field_name("function");
+                if let Some(callee) =
+                    callee.filter(|c| is_member_call(*c, specifier.as_deref(), lang))
+                {
+                    file.member_calls
+                        .borrow_mut()
+                        .push((sink.edges.len(), callee.byte_range()));
+                }
                 sink.edges.push(RawEdge {
                     source: ctx.parent_id.clone(),
                     relation: Relation::Calls,
@@ -1607,6 +1663,11 @@ fn walk(node: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
                 .borrow_mut()
                 .push((sink.edges.len(), node.byte_range()));
         }
+        if is_member_call(node, edge.specifier.as_deref(), lang) {
+            file.member_calls
+                .borrow_mut()
+                .push((sink.edges.len(), node.byte_range()));
+        }
         sink.edges.push(edge);
     }
     if matches!(
@@ -1642,6 +1703,12 @@ fn walk(node: TsNode, ctx: &Ctx, file: &FileCtx, sink: &mut Sink) {
     for child in node.named_children(&mut cursor) {
         walk(child, child_ctx, file, sink);
     }
+}
+
+fn is_member_call(callee: TsNode, specifier: Option<&str>, lang: &str) -> bool {
+    matches!(lang, "typescript" | "tsx")
+        && specifier.is_none()
+        && callee.kind() == "member_expression"
 }
 
 /// Pushes one `calls` raw edge for each argument of the Python call `call`

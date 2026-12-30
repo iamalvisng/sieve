@@ -5,6 +5,17 @@ All notable changes to this project are in this file.
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.17] - 2026-12-30
+
+This release removes the wrong exact links of method calls from TypeScript and JavaScript answers.
+
+After the update, restart your agents. You do not need to run `sieve build`: the first query after the update reads your files again.
+
+### Fixed
+
+- In TypeScript and JavaScript, a method call `x.f()` is an exact link only when the file itself proves the class of `x`: by `new X()`, by a written type, or by `this`. Before, a static method `load` that calls `item.load()` had an exact link to itself. A call that the file does not prove shows as a guess. On 24 public repos, 23 wrong exact links are gone, 1,050 more right ones are found, and 23 right ones are guesses now.
+- `sieve callers` finds more method calls: `X.f()` for a static method, `this.field.f()`, and a method of a parent class in the same file.
+
 ## [0.2.16] - 2026-12-29
 
 This release removes wrong exact links from TypeScript and JavaScript answers.

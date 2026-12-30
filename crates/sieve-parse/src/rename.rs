@@ -590,7 +590,7 @@ fn grammar_of(path: &str) -> Option<&'static str> {
         .filter(|g| matches!(*g, "typescript" | "tsx"))
 }
 
-fn is_js_path(path: &str) -> bool {
+pub(crate) fn is_js_path(path: &str) -> bool {
     [".js", ".jsx", ".mjs", ".cjs"]
         .iter()
         .any(|e| path.ends_with(e))

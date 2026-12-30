@@ -11,7 +11,7 @@ pub(crate) enum Bound {
     Unknown,
 }
 
-type Names = HashMap<String, Bound>;
+type Names = HashMap<String, (Bound, usize)>;
 
 #[derive(Default)]
 pub(crate) struct Scopes {
@@ -20,17 +20,31 @@ pub(crate) struct Scopes {
 
 impl Scopes {
     pub(crate) fn inner(&mut self, above: &[TsNode], name: &str, source: &str) -> Option<Bound> {
+        self.inner_at(above, name, source).map(|(bound, _)| bound)
+    }
+
+    pub(crate) fn nearest(&mut self, above: &[TsNode], name: &str, source: &str) -> Option<Bound> {
+        self.declared_at(above, name, source)
+            .map(|(bound, _)| bound)
+    }
+
+    fn inner_at(&mut self, above: &[TsNode], name: &str, source: &str) -> Option<(Bound, usize)> {
         let inner = above.iter().filter(|n| n.kind() != "program");
         inner
             .filter(|n| is_scope(n.kind()))
             .find_map(|n| match n.kind() {
-                "with_statement" => Some(Bound::Unknown),
+                "with_statement" => Some((Bound::Unknown, n.start_byte())),
                 _ => self.names(*n, source).get(name).copied(),
             })
     }
 
-    pub(crate) fn nearest(&mut self, above: &[TsNode], name: &str, source: &str) -> Option<Bound> {
-        self.inner(above, name, source).or_else(|| {
+    pub(crate) fn declared_at(
+        &mut self,
+        above: &[TsNode],
+        name: &str,
+        source: &str,
+    ) -> Option<(Bound, usize)> {
+        self.inner_at(above, name, source).or_else(|| {
             let root = above.last().filter(|n| n.kind() == "program")?;
             self.names(*root, source).get(name).copied()
         })
@@ -43,7 +57,7 @@ impl Scopes {
     }
 }
 
-fn is_function(kind: &str) -> bool {
+pub(crate) fn is_function(kind: &str) -> bool {
     matches!(
         kind,
         "function_declaration"
@@ -152,8 +166,8 @@ fn add_nested_vars(scope: TsNode, source: &str, names: &mut Names) {
     });
 }
 
-fn add(name: &str, bound: Bound, names: &mut Names) {
-    let kept = names.entry(name.to_string()).or_insert(bound);
+fn add(name: &str, bound: Bound, at: usize, names: &mut Names) {
+    let (kept, _) = names.entry(name.to_string()).or_insert((bound, at));
     let two = (*kept, bound);
     if matches!(two, (Bound::Function(a), Bound::Function(b)) if a != b) {
         *kept = Bound::Other;
@@ -166,8 +180,10 @@ fn line_of(node: TsNode) -> u32 {
 
 fn add_name(node: TsNode, bound: Bound, source: &str, names: &mut Names) {
     let name = node.child_by_field_name("name");
-    if let Some(Ok(text)) = name.map(|n| n.utf8_text(source.as_bytes())) {
-        add(text, bound, names);
+    if let Some(name) = name {
+        if let Ok(text) = name.utf8_text(source.as_bytes()) {
+            add(text, bound, name.start_byte(), names);
+        }
     }
 }
 
@@ -182,7 +198,7 @@ fn add_pattern(pattern: TsNode, bound: Bound, source: &str, names: &mut Names) {
             "identifier" | "shorthand_property_identifier_pattern"
         ) {
             if let Ok(text) = n.utf8_text(source.as_bytes()) {
-                add(text, bound, names);
+                add(text, bound, n.start_byte(), names);
             }
         }
         let value = match n.kind() {
