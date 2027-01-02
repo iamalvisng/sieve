@@ -11,7 +11,10 @@ use sieve_core::{Graph, Kind, Node};
 
 use super::format::row_of;
 use super::structural::{incoming_counts, resolve_symbol, walked_edges};
-use super::{is_test_path, parse_span_pointer, pointer_of, slice_span_capped, to_hit, wants_tests};
+use super::{
+    is_test_path, normalize_path_prefix, parse_span_pointer, pointer_of, slice_span_capped, to_hit,
+    wants_tests,
+};
 use crate::grep::{grep_graph, GrepOptions};
 
 /// The most definition rows the answer prints.
@@ -182,7 +185,11 @@ pub fn format_def(
     let Some(top) = def.nodes.first() else {
         let (rows, unreadable) = grep_rows(graph, repo_root, ident, in_prefix);
         if rows.is_empty() {
-            let mut line = format!("no definition and no occurrence of {q} in the index");
+            let place = match in_prefix.map(normalize_path_prefix) {
+                Some(prefix) if !prefix.is_empty() => format!("under {prefix}"),
+                _ => "in the index".to_string(),
+            };
+            let mut line = format!("no definition and no occurrence of {q} {place}");
             if unreadable > 0 {
                 line.push_str(&format!(" ({unreadable} indexed files unreadable)"));
             }
@@ -285,6 +292,18 @@ mod tests {
 
     fn id(q: &str) -> Ident {
         single_ident(q).expect("an identifier")
+    }
+
+    #[test]
+    fn a_limited_miss_names_the_folder_and_not_the_index() {
+        let g = graph(vec![node("a.ts#x", "x", "src/a.ts", "L1-L1", true)], vec![]);
+        let dir = TempDir::new("def-folder");
+        let ident = id("gone");
+        let text = |folder: Option<&str>| {
+            format_def(&g, &dir, &ident, &define(&g, &ident, folder), folder)
+        };
+        assert!(text(Some("src/")).contains("no occurrence of gone under src\n"));
+        assert!(text(None).contains("no occurrence of gone in the index\n"));
     }
 
     /// Writes `a.ts` with `n` lines `line1`..`lineN` and returns a graph with

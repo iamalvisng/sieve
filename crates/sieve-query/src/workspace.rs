@@ -157,6 +157,7 @@ pub fn federate_grep(
             groups,
             truncated,
             dropped_files,
+            outside: None,
         },
         saved_files,
         saved_chars,
@@ -236,7 +237,7 @@ pub fn federate_callers(
     for ChildGraph { child, graph, .. } in &graphs.loaded {
         let matches = match resolve_symbol(graph, symbol, in_prefix) {
             Ok(m) => m,
-            Err(CallersError::NoSymbol { .. }) => continue,
+            Err(CallersError::NoSymbol { .. } | CallersError::OutsidePrefix { .. }) => continue,
             Err(e) => return Err(e),
         };
         let results: Vec<(&Node, Vec<Hit>)> = matches

@@ -23,7 +23,7 @@ Restart the agent after you change its MCP config.
 
 ## Tools
 
-The server has seven tools.
+The server has eight tools.
 
 | Tool | Inputs | Use |
 |---|---|---|
@@ -34,6 +34,7 @@ The server has seven tools.
 | `sieve_map` | `max_dirs`, `in` | Orientation. Like `sieve map`. |
 | `sieve_check` | none | Reports drift between the index and the code. |
 | `sieve_why` | `symbol` (required), `all` | The decision records for a symbol. |
+| `sieve_rename` | `symbol` and `new_name` (required), `write`, `expect`, `in` | Rename a function across files. A dry run by default. See [Rename](rename.md). |
 
 Notes:
 

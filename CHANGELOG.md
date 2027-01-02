@@ -5,6 +5,20 @@ All notable changes to this project are in this file.
 The format follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/).
 This project follows [Semantic Versioning](https://semver.org/).
 
+## [0.2.18] - 2027-01-02
+
+This release fixes the empty answer of a search that is limited to a folder.
+
+After the update, restart your agents. You do not need to run `sieve build`.
+
+### Fixed
+
+- `sieve find --in <folder>` with no hit in the folder now says when the text is elsewhere in the repo. It gives the count of hits and files outside the folder, and up to 5 places. Before, it said only "no hits", and an agent could take that as "this does not exist".
+- `sieve callers --in <folder>` no longer says "no symbol named X" when `X` is defined outside the folder. It names the symbol and the command to run. `--in` limits where the symbol is defined, not where the calls are.
+- `sieve query <name> --def --in <folder>` no longer says "in the index" when it looked in one folder only.
+- The MCP tools `sieve_find` and `sieve_callers` give the same answers.
+- The MCP guide lists all eight tools.
+
 ## [0.2.17] - 2026-12-30
 
 This release removes the wrong exact links of method calls from TypeScript and JavaScript answers.

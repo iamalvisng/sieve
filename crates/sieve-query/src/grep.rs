@@ -76,6 +76,37 @@ pub struct GrepResult {
     /// report names them; the JSON report leaves them out.
     #[serde(skip)]
     pub dropped_files: Vec<String>,
+    #[serde(skip)]
+    pub outside: Option<OutsideHits>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutsideHits {
+    pub prefix: String,
+    pub hits: usize,
+    pub files: usize,
+    pub rows: Vec<String>,
+}
+
+const MAX_OUTSIDE_ROWS: usize = 5;
+
+fn outside_hits(prefix: &str, wide: &GrepResult) -> Option<OutsideHits> {
+    let mut seen = std::collections::HashSet::new();
+    let firsts: Vec<String> = wide
+        .groups
+        .iter()
+        .filter(|g| seen.insert(g.path.as_str()))
+        .filter_map(|g| {
+            let hit = g.hits.iter().min_by_key(|h| h.line)?;
+            Some(format!("{}:{}: {}", g.path, hit.line, hit.text))
+        })
+        .collect();
+    (wide.total_hits > 0).then(|| OutsideHits {
+        prefix: prefix.to_string(),
+        hits: wide.total_hits + wide.truncated.hits,
+        files: firsts.len() + wide.dropped_files.len(),
+        rows: firsts.into_iter().take(MAX_OUTSIDE_ROWS).collect(),
+    })
 }
 
 impl GrepResult {
@@ -686,6 +717,17 @@ fn grep_with<T: AsRef<str>>(
             .then_with(|| collate(&a.path, &b.path))
     });
 
+    let outside = match &prefix {
+        Some(p) if total_hits == 0 && !p.is_empty() => {
+            let anywhere = GrepOptions {
+                in_prefix: None,
+                ..opts.clone()
+            };
+            outside_hits(p, &grep_with(graph, repo_root, pattern, &anywhere, read)?)
+        }
+        _ => None,
+    };
+
     Ok(GrepResult {
         pattern: pattern.to_string(),
         files_searched: file_nodes.len(),
@@ -696,6 +738,7 @@ fn grep_with<T: AsRef<str>>(
             hits: truncated_hits,
         },
         dropped_files,
+        outside,
     })
 }
 
@@ -806,13 +849,10 @@ fn collapse_trailing_newlines(s: &str) -> String {
 /// Renders the zero-hit note Sieve prints to stderr when `grep` finds
 /// nothing.
 pub fn zero_hit_note(r: &GrepResult) -> String {
-    let mut note = format!(
-        "no hits for \"{}\" in {} indexed files \u{2014} try a bare symbol name or a short \
-substring, or run {} query \"<question>\". Use raw grep -rn only for files the index does not hold",
-        r.pattern,
-        r.files_searched,
-        sieve_core::product().name
-    );
+    let mut note = match &r.outside {
+        Some(outside) => outside_note(r, outside),
+        None => nowhere_note(r),
+    };
     if r.truncated.files > 0 {
         let s = if r.truncated.files == 1 { "" } else { "s" };
         note.push_str(&format!(
@@ -822,6 +862,39 @@ substring, or run {} query \"<question>\". Use raw grep -rn only for files the i
         ));
     }
     note
+}
+
+fn outside_note(r: &GrepResult, outside: &OutsideHits) -> String {
+    let mut note = format!(
+        "no hits for \"{}\" in {} indexed files under {} \u{2014} but {} in {} outside it:",
+        r.pattern,
+        r.files_searched,
+        outside.prefix,
+        sieve_core::voice::count(outside.hits, "hit"),
+        sieve_core::voice::count(outside.files, "file")
+    );
+    for row in &outside.rows {
+        note.push_str("\n  ");
+        note.push_str(row);
+    }
+    if outside.files > outside.rows.len() {
+        note.push_str(&format!(
+            "\n  +{} more files",
+            outside.files - outside.rows.len()
+        ));
+    }
+    note.push_str("\nSearch again without the folder limit to see each hit");
+    note
+}
+
+fn nowhere_note(r: &GrepResult) -> String {
+    format!(
+        "no hits for \"{}\" in {} indexed files \u{2014} try a bare symbol name or a short \
+substring, or run {} query \"<question>\". Use raw grep -rn only for files the index does not hold",
+        r.pattern,
+        r.files_searched,
+        sieve_core::product().name
+    )
 }
 
 #[cfg(test)]
@@ -1288,6 +1361,49 @@ mod tests {
         }
         let behind = grep_graph_cached(&graph, &dir, r"(?<![\s\S])abc", &default_opts());
         assert_eq!(behind.expect("grep").total_hits, 1);
+    }
+
+    #[test]
+    fn a_hit_outside_the_folder_is_named_when_the_folder_has_none() {
+        let mut graph = empty_graph();
+        let dir = tempdir("outside-folder");
+        for name in ["web/x.ts", "lib/a.ts", "lib/b.ts"] {
+            graph.nodes.push(file_node(name, 2));
+            std::fs::create_dir_all(dir.join(name).parent().expect("parent")).expect("mkdir");
+        }
+        std::fs::write(dir.join("web/x.ts"), "const x = 1;\n").expect("write");
+        std::fs::write(dir.join("lib/a.ts"), "\nsave(1);\nsave(2);\n").expect("write");
+        std::fs::write(dir.join("lib/b.ts"), "save(3);\n").expect("write");
+        let opts = |folder: &str| GrepOptions {
+            in_prefix: Some(folder.to_string()),
+            ..default_opts()
+        };
+        let limited = grep_graph(&graph, &dir, "save", &opts("web/")).expect("grep runs");
+        assert_eq!(limited.total_hits, 0);
+        assert_eq!(
+            zero_hit_note(&limited),
+            "no hits for \"save\" in 1 indexed files under web \u{2014} but 3 hits in 2 files outside it:\n  \
+lib/a.ts:2: save(1);\n  lib/b.ts:1: save(3);\nSearch again without the folder limit to see each hit"
+        );
+        assert!(!serde_json::to_string(&limited)
+            .expect("json")
+            .contains("outside"));
+
+        let capped = GrepOptions {
+            max_hits: 1,
+            ..opts("web")
+        };
+        let capped = grep_graph(&graph, &dir, "save", &capped).expect("grep runs");
+        let outside = capped.outside.expect("outside hits");
+        assert_eq!((outside.hits, outside.files), (3, 2));
+        assert_eq!(outside.rows, ["lib/a.ts:2: save(1);"]);
+
+        let nowhere = grep_graph(&graph, &dir, "zzz", &opts("web")).expect("grep runs");
+        assert_eq!(nowhere.outside, None);
+        assert!(zero_hit_note(&nowhere)
+            .starts_with("no hits for \"zzz\" in 1 indexed files \u{2014} try a bare"));
+        let inside = grep_graph(&graph, &dir, "save", &opts("lib")).expect("grep runs");
+        assert_eq!((inside.total_hits, inside.outside), (3, None));
     }
 
     #[test]

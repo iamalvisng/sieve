@@ -74,6 +74,9 @@ lists those lines after the callers:
 This covers Rust, TypeScript, JavaScript and Python. With `--json`, the key
 `unlinked` holds these uses.
 
+`--in <path>` limits where the symbol is defined, not where the calls are. If
+the symbol is defined only outside that folder, the answer names it.
+
 Flags: `--direction <in|out>` (`out` lists callees), `-d/--depth <n|all>`, `--in`, `--json`.
 
 ## find
@@ -93,6 +96,9 @@ _createServer.onHMRUpdate  fn  packages/vite/src/node/server/index.ts:919-926  Â
 ...
 ðŸŽ¯ 5 hits in 5 symbols
 ```
+
+If `--in` leaves no hit but the text is elsewhere in the repo, the answer gives
+the count outside the folder and up to 5 places.
 
 Flags: `-i/--ignore-case`, `--fixed`, `--in <path>`, `--json`, `--no-refresh`.
 

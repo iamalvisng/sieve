@@ -1,1 +1,4 @@
-no hits for "add" in 4 indexed files — try a bare symbol name or a short substring, or run sieve query "<question>". Use raw grep -rn only for files the index does not hold
+no hits for "add" in 4 indexed files under src — but 3 hits in 2 files outside it:
+  py/helpers.py:1: def add(a, b):
+  py/main.py:6: return add(a, b)
+Search again without the folder limit to see each hit

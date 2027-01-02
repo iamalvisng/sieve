@@ -16,6 +16,7 @@ use serde::Serialize;
 use sieve_core::{Confidence, Edge, Graph, Kind, Node, Relation};
 use thiserror::Error;
 
+use crate::ask::kind_word;
 use crate::ask::structural::{candidate_id, resolve_symbol_with as resolve_symbol_matches_with};
 #[cfg(test)]
 use crate::grep::grep_graph;
@@ -46,6 +47,35 @@ pub enum CallersError {
     PrefixNotIndexed { prefix: String, scopes: Vec<String> },
     #[error("{}", no_symbol_message(query))]
     NoSymbol { query: String },
+    #[error("{}", outside_prefix_message(query, prefix, rows, *total))]
+    OutsidePrefix {
+        query: String,
+        prefix: String,
+        rows: Vec<String>,
+        total: usize,
+    },
+}
+
+const MAX_OUTSIDE_ROWS: usize = 5;
+
+fn outside_prefix_message(query: &str, prefix: &str, rows: &[String], total: usize) -> String {
+    let verb = if total == 1 { "is" } else { "are" };
+    let mut out = format!(
+        "no symbol named {query} under {prefix} — {} with this name {verb} outside it:",
+        sieve_core::voice::count(total, "symbol")
+    );
+    for row in rows {
+        out.push_str("\n  ");
+        out.push_str(row);
+    }
+    if total > rows.len() {
+        out.push_str(&format!("\n  +{} more", total - rows.len()));
+    }
+    out.push_str(&format!(
+        "\nThe folder limits where the symbol is defined, not where the calls are — run {} callers {query}",
+        sieve_core::product().name
+    ));
+    out
 }
 
 /// Renders the `NoSymbol` message, naming the active product's build
@@ -239,7 +269,24 @@ pub fn resolve_symbol_with<'a>(
                 });
             }
         }
-        matches.retain(|n| path_under_prefix(&n.path, &normalized));
+        let (inside, outside): (Vec<&Node>, Vec<&Node>) = matches
+            .into_iter()
+            .partition(|n| path_under_prefix(&n.path, &normalized));
+        if inside.is_empty() && !outside.is_empty() {
+            return Err(CallersError::OutsidePrefix {
+                query: query.to_string(),
+                prefix: normalized,
+                rows: outside
+                    .iter()
+                    .take(MAX_OUTSIDE_ROWS)
+                    .map(|n| {
+                        sieve_core::voice::row(&n.name, kind_word(n.kind), &n.path, Some(&n.span))
+                    })
+                    .collect(),
+                total: outside.len(),
+            });
+        }
+        matches = inside;
     }
 
     if matches.is_empty() {
@@ -1708,6 +1755,45 @@ mod tests {
         let found = resolve_symbol(&g, "run", Some("src/app")).expect("resolves");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].path, "src/app/a.ts");
+    }
+
+    #[test]
+    fn a_symbol_outside_the_folder_is_named_and_not_denied() {
+        let nodes = (1..=7)
+            .map(|i| {
+                let path = format!("lib/b{i}.ts");
+                node(
+                    &format!("{path}#run"),
+                    "run",
+                    Kind::Function,
+                    &path,
+                    "L1-L2",
+                )
+            })
+            .chain([node(
+                "src/a.ts#go",
+                "go",
+                Kind::Function,
+                "src/a.ts",
+                "L1-L2",
+            )])
+            .collect();
+        let g = graph(nodes, Vec::new());
+        let text = resolve_symbol(&g, "run", Some("./src/"))
+            .expect_err("nothing under src")
+            .to_string();
+        assert!(
+            text.starts_with("no symbol named run under src — 7 symbols with this name are outside it:\n  run  fn  lib/b1.ts:1-2\n"),
+            "{text}"
+        );
+        assert!(text.contains("\n  +2 more\n"), "{text}");
+        assert!(text.ends_with("run sieve callers run"), "{text}");
+        assert_eq!(
+            resolve_symbol(&g, "nope", Some("src"))
+                .expect_err("nowhere")
+                .to_string(),
+            "no symbol named nope — try sieve find nope"
+        );
     }
 
     #[test]
